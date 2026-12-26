@@ -6,6 +6,7 @@ const pem = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.expor
 const KEY = JSON.stringify({ type: "service_account", project_id: "sciat-mdm-01", client_email: "mdm@sciat-mdm-01.iam.gserviceaccount.com", private_key: pem });
 const ENT = "enterprises/LC04xkq1";
 const recent = new Date(Date.now() - 3_600_000).toISOString();
+const tokenExpires = new Date(Date.now() + 7 * 86_400_000).toISOString();
 
 /** Fake Google: OAuth token endpoint + the Android Management API calls SCIAT makes. */
 const google: { calls: Array<{ method: string; path: string; query: Record<string, string>; body: Json }>; devices: Json[]; failToken: boolean } = { calls: [], devices: [], failToken: false };
@@ -21,7 +22,7 @@ const fakeGoogle = (async (input: string | URL | Request, init?: RequestInit) =>
   if (method === "GET" && path === ENT) return json(200, { name: ENT, enterpriseDisplayName: "Kilimanjaro Bank" });
   if (method === "GET" && path === "enterprises/LC99other") return json(404, { error: { status: "NOT_FOUND", message: "Enterprise not found" } });
   if (method === "PATCH" && path === `${ENT}/policies/sciat-baseline`) return json(200, {});
-  if (method === "POST" && path === `${ENT}/enrollmentTokens`) return json(200, { name: `${ENT}/enrollmentTokens/tok1`, value: "ABCDEFGHIJ", qrCode: '{"android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME":"com.google.android.apps.work.clouddpc/.receivers.CloudDeviceAdminReceiver"}', expirationTimestamp: "2026-12-01T00:00:00Z" });
+  if (method === "POST" && path === `${ENT}/enrollmentTokens`) return json(200, { name: `${ENT}/enrollmentTokens/tok1`, value: "ABCDEFGHIJ", qrCode: '{"android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME":"com.google.android.apps.work.clouddpc/.receivers.CloudDeviceAdminReceiver"}', expirationTimestamp: tokenExpires });
   if (method === "DELETE" && path === `${ENT}/enrollmentTokens/tok1`) return json(200, {});
   if (method === "GET" && path === `${ENT}/devices`) return json(200, { devices: google.devices });
   if (method === "POST" && path.endsWith(":issueCommand")) return json(200, { name: `${path}/operations/1` });
@@ -121,7 +122,7 @@ describe("Mobile device management — Android Enterprise", () => {
     expect((await analyst.post("/mobile/android/enrollment-tokens", { organizationId: org, ownership: "company", validDays: 7 })).status).toBe(403);
     const r = await admin.post("/mobile/android/enrollment-tokens", { organizationId: org, ownership: "company", validDays: 7, assignee: "Amina Mushi" });
     expect(r.status).toBe(201);
-    expect(r.body).toMatchObject({ ownership: "company", assignee: "Amina Mushi", value: "ABCDEFGHIJ", expiresAt: "2026-12-01T00:00:00.000Z" });
+    expect(r.body).toMatchObject({ ownership: "company", assignee: "Amina Mushi", value: "ABCDEFGHIJ", expiresAt: tokenExpires });
     expect(JSON.parse(r.body.qrCode)).toHaveProperty("android.app.extra.PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME");
     const sent = google.calls.filter((c) => c.path === `${ENT}/enrollmentTokens`).at(-1)!.body;
     expect(sent).toMatchObject({ policyName: `${ENT}/policies/sciat-baseline`, duration: "604800s", allowPersonalUsage: "PERSONAL_USAGE_DISALLOWED" });

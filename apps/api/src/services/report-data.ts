@@ -765,13 +765,13 @@ export class SqlReportDataSource implements ReportDataSource {
         const rows = await this.sql(
           tx,
           q,
-          `SELECT DISTINCT ON (s.organization_id) s.organization_id, s.day, s.fact
+          `SELECT DISTINCT ON (s.organization_id) s.organization_id, to_char(s.day, 'YYYY-MM-DD') AS day_text, s.fact
              FROM endpoint_posture_snapshots s JOIN organizations o ON o.id = s.organization_id
             WHERE ${org("s.organization_id")} AND s.day <= :as_of::date
             ORDER BY s.organization_id, s.day DESC`,
           { as_of: asOf },
         );
-        return rows.map((r) => ({ ...(r.fact as Omit<EndpointPostureFact, "organizationId" | "asOf">), organizationId: String(r.organization_id), asOf: String(r.day instanceof Date ? r.day.toISOString().slice(0, 10) : r.day).slice(0, 10) }));
+        return rows.map((r) => ({ ...(r.fact as Omit<EndpointPostureFact, "organizationId" | "asOf">), organizationId: String(r.organization_id), asOf: String(r.day_text) }));
       });
     }
     return this.livePosture(q);
