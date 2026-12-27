@@ -1,8 +1,8 @@
 import type { RoleBinding, RoleKey } from "@bloody/contracts";
-import { ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
+import { KeyRound, LogOut, ShieldCheck, Trash2, UserPlus, Users, UsersRound, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { errorMessage } from "../../api/client";
+import { api, errorMessage } from "../../api/client";
 import {
   useAddTeamMember,
   useCreateTeam,
@@ -17,7 +17,7 @@ import {
   useUpdateUser,
   useUsers,
 } from "../../api/hooks";
-import type { TeamView, UserSummary } from "../../api/types";
+import type { AccessLink, TeamView, UserSummary } from "../../api/types";
 import { useSession } from "../../app/session";
 import { Badge } from "../../components/Badge";
 import { Button, IconButton } from "../../components/Button";
@@ -29,6 +29,8 @@ import { Dialog, Drawer } from "../../components/Overlay";
 import { PageHeader } from "../../components/PageHeader";
 import { RelativeTime } from "../../components/RelativeTime";
 import { Tabs } from "../../components/Tabs";
+import { AccessLinkDialog, GiveAccessDialog } from "../../features/keys/AccessLink";
+import { useAttempt } from "../../features/keys/hooks";
 import { useResetUserMfa } from "../../features/mfa/hooks";
 import { MfaPolicyCard } from "../../features/mfa/MfaPolicyCard";
 import { userLabel } from "../../features/users/useActorName";
@@ -36,6 +38,13 @@ import { humanize } from "../../lib/format";
 import { bindingLabel, permissionCount, roleLabel, sameBinding, USER_ROLES } from "../../lib/roles";
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+/** How someone gets in, in a word or two. */
+function signsInWith(u: UserSummary): { label: string; tone: "success" | "danger" | "neutral" } {
+  if (u.twoStep) return { label: u.keys ? (u.keys === 1 ? "1 key" : `${u.keys} keys`) : "Password and app", tone: "success" };
+  if (u.hasPassword) return { label: "Password alone", tone: "danger" };
+  return { label: "Nothing yet", tone: "neutral" };
+}
 
 /** Role + scope picker. Scopes offered are the organizations where the principal may manage users. */
 function BindingPicker({ onAdd, pending, fixedOrganization }: { onAdd: (b: RoleBinding) => void; pending?: boolean; fixedOrganization?: string | null }) {
@@ -97,12 +106,16 @@ function UserDrawer({ user, onClose }: { user: UserSummary; onClose: () => void 
   const update = useUpdateUser();
   const resetMfa = useResetUserMfa();
   const [confirmMfaReset, setConfirmMfaReset] = useState(false);
+  const [giving, setGiving] = useState(false);
+  const signOut = useAttempt();
+  const [ended, setEnded] = useState<number | null>(null);
   const isSelf = user.id === session.principal.id;
   const canWrite = session.canAnywhere("user:write") && !isSelf;
   const [displayName, setDisplayName] = useState(user.displayName ?? "");
   const [title, setTitle] = useState(user.title ?? "");
   const disabled = user.status === "disabled" || user.disabled === true;
   const error = grant.error ?? revoke.error ?? update.error ?? resetMfa.error;
+  const way = signsInWith(user);
   return (
     <Drawer
       open
@@ -135,6 +148,16 @@ function UserDrawer({ user, onClose }: { user: UserSummary; onClose: () => void 
                 </Button>
               )
             ) : null}
+            {disabled ? null : (
+              <>
+                <Button size="sm" icon={KeyRound} onClick={() => setGiving(true)}>
+                  Registration link…
+                </Button>
+                <Button size="sm" icon={LogOut} loading={signOut.busy} onClick={() => void signOut.run(async () => setEnded((await api.post<{ ended: number }>(`/users/${user.id}/sign-out`)).ended))}>
+                  Sign out everywhere
+                </Button>
+              </>
+            )}
             <Button size="sm" variant={disabled ? "primary" : "danger"} loading={update.isPending && update.variables?.patch.status !== undefined} onClick={() => update.mutate({ id: user.id, patch: { status: disabled ? "active" : "disabled" } })}>
               {disabled ? "Re-enable user" : "Disable user"}
             </Button>
@@ -146,13 +169,19 @@ function UserDrawer({ user, onClose }: { user: UserSummary; onClose: () => void 
         <DescriptionList
           items={[
             { label: "Status", value: <Badge tone={disabled ? "neutral" : user.status === "invited" ? "info" : "success"}>{humanize(user.status ?? (disabled ? "disabled" : "active"))}</Badge> },
-            { label: "MFA", value: user.mfaEnabled ? <Badge tone="success">Enrolled</Badge> : <Badge tone="danger">Not enrolled</Badge> },
+            { label: "Signs in with", value: <Badge tone={way.tone}>{way.label}</Badge> },
             { label: "Last sign-in", value: user.lastLoginAt ? <RelativeTime value={user.lastLoginAt} /> : "Never" },
             { label: "Home organization", value: user.organizationId ? session.organizationName(user.organizationId) : "Tenant (MSSP / account)" },
             { label: "Teams", value: (user.teams ?? []).map((t) => `${t.name}${t.memberRole === "lead" ? " (lead)" : ""}`).join(", ") || null, wide: true },
             ...(user.locked ? [{ label: "Lockout", value: <Badge tone="warning">Temporarily locked after failed sign-ins</Badge> }] : []),
           ]}
         />
+        {signOut.error || ended !== null ? (
+          <p role="status" className={signOut.error ? "text-sm text-sev-critical" : "text-sm text-fg-muted"}>
+            {signOut.error || (ended === 0 ? "They were not signed in anywhere." : `Signed out of ${ended} ${ended === 1 ? "browser" : "browsers"}.`)}
+          </p>
+        ) : null}
+        {giving ? <GiveAccessDialog person={{ id: user.id, name: userLabel(user) }} onClose={() => setGiving(false)} /> : null}
         {canWrite ? (
           <form
             className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end"
@@ -189,7 +218,7 @@ function UserDrawer({ user, onClose }: { user: UserSummary; onClose: () => void 
   );
 }
 
-function InviteUserDialog({ onClose }: { onClose: () => void }) {
+function InviteUserDialog({ onClose }: { onClose: (made?: { name: string; link: AccessLink }) => void }) {
   const session = useSession();
   const create = useCreateUser();
   const [email, setEmail] = useState("");
@@ -202,15 +231,15 @@ function InviteUserDialog({ onClose }: { onClose: () => void }) {
   const submit = () => {
     setSubmitted(true);
     if (errors.email || errors.bindings) return;
-    create.mutate({ email: email.trim().toLowerCase(), displayName: displayName.trim() || null, title: title.trim() || null, organizationId: homeOrg, roles: bindings }, { onSuccess: () => onClose() });
+    create.mutate({ email: email.trim().toLowerCase(), displayName: displayName.trim() || null, title: title.trim() || null, organizationId: homeOrg, roles: bindings }, { onSuccess: (made) => onClose(made.link ? { name: userLabel(made), link: made.link } : undefined) });
   };
   return (
     <Dialog
       open
-      onClose={onClose}
+      onClose={() => onClose()}
       size="lg"
       title="Invite user"
-      description="The user receives an invitation to set a password (or signs in with SSO). MFA enrolment is enforced at first sign-in when your policy requires it."
+      description="You get a link to pass on. They open it and register their own key, without a password, or sign in with SSO."
       footer={
         <>
           {create.isError ? (
@@ -218,7 +247,7 @@ function InviteUserDialog({ onClose }: { onClose: () => void }) {
               {errorMessage(create.error)}
             </span>
           ) : null}
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={() => onClose()}>Cancel</Button>
           <Button variant="primary" icon={UserPlus} loading={create.isPending} onClick={submit}>
             Invite
           </Button>
@@ -429,6 +458,7 @@ export default function UsersPage() {
   const users = useUsers({ enabled: session.canAnywhere("user:read") });
   const teams = useTeams({ enabled: session.canAnywhere("user:read") });
   const [inviting, setInviting] = useState(false);
+  const [invited, setInvited] = useState<{ name: string; link: AccessLink } | null>(null);
   const [creatingTeam, setCreatingTeam] = useState(false);
   const selectedUser = users.data?.find((u) => u.id === params.get("id")) ?? null;
   const selectedTeam = teams.data?.find((t) => t.id === params.get("team")) ?? null;
@@ -444,7 +474,7 @@ export default function UsersPage() {
       { id: "name", header: "User", accessor: (u) => userLabel(u), hideable: false, cell: (u) => <span><span className="block font-medium text-heading">{userLabel(u)}</span><span className="block text-2xs text-fg-subtle">{u.email}</span></span> },
       { id: "title", header: "Title", accessor: (u) => u.title ?? null, defaultHidden: true },
       { id: "status", header: "Status", accessor: (u) => u.status ?? (u.disabled ? "disabled" : "active"), cell: (u) => <Badge size="xs" tone={u.disabled || u.status === "disabled" ? "neutral" : u.status === "invited" ? "info" : "success"}>{humanize(u.status ?? (u.disabled ? "disabled" : "active"))}</Badge>, filter: { kind: "select", options: ["active", "invited", "disabled"].map((s) => ({ value: s, label: humanize(s) })) } },
-      { id: "mfa", header: "MFA", accessor: (u) => (u.mfaEnabled ? "Enrolled" : "Missing"), cell: (u) => (u.mfaEnabled ? <Badge size="xs" tone="success">Enrolled</Badge> : <Badge size="xs" tone="danger">Missing</Badge>), filter: { kind: "select", options: [{ value: "Enrolled", label: "Enrolled" }, { value: "Missing", label: "Missing" }] } },
+      { id: "mfa", header: "Signs in with", accessor: (u) => signsInWith(u).label, cell: (u) => <Badge size="xs" tone={signsInWith(u).tone}>{signsInWith(u).label}</Badge> },
       {
         id: "roles",
         header: "Roles",
@@ -553,7 +583,15 @@ export default function UsersPage() {
       )}
       {selectedUser ? <UserDrawer key={selectedUser.id} user={selectedUser} onClose={() => set("id", null)} /> : null}
       {selectedTeam ? <TeamDrawer key={selectedTeam.id} team={selectedTeam} users={users.data ?? []} onClose={() => set("team", null)} /> : null}
-      {inviting ? <InviteUserDialog onClose={() => setInviting(false)} /> : null}
+      {inviting ? (
+        <InviteUserDialog
+          onClose={(made) => {
+            setInviting(false);
+            setInvited(made ?? null);
+          }}
+        />
+      ) : null}
+      {invited ? <AccessLinkDialog {...invited} onClose={() => setInvited(null)} /> : null}
       {creatingTeam ? <CreateTeamDialog onClose={() => setCreatingTeam(false)} /> : null}
     </div>
   );

@@ -14,6 +14,7 @@ import { AttackPathEngine, RiskEngine } from "@bloody/engines";
 import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from "fastify";
 import { actorFromRequest, writeAudit, type AuditOutcome } from "./audit/audit.js";
 import { OidcProvider, type ExternalAuthProvider } from "./auth/oidc.js";
+import { KeyService } from "./auth/keys.js";
 import { AuthService } from "./auth/service.js";
 import { CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, type AuditState } from "./auth/types.js";
 import type { AppConfig } from "./config.js";
@@ -153,11 +154,14 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
   const attackPathEngine = new AttackPathEngine({ riskEngine: risk, clock: { now } });
   const inventory = new InventoryService(risk, now);
   const auth = new AuthService(db, config, secrets, now);
+  const keys = new KeyService(db, auth, config);
   const oidc = deps.oidc !== undefined ? deps.oidc : config.oidc ? new OidcProvider(config.oidc, auth.tokenSettings) : null;
 
   const app = Fastify({
     logger: deps.logger ?? (config.env === "test" ? false : { level: config.logLevel, redact: ["req.headers.authorization", "req.headers.cookie", 'res.headers["set-cookie"]'] }),
-    trustProxy: config.http.trustProxy,
+    // Believe X-Forwarded-For only as far as our own proxies wrote it: a visitor can send any
+    // first entry they like, and rate limits and the audit trail go by this address.
+    trustProxy: config.http.trustProxy ? ["loopback", "linklocal", "uniquelocal"] : false,
     bodyLimit: config.http.bodyLimitBytes,
     genReqId: (req) => {
       const incoming = req.headers["x-request-id"];
@@ -273,7 +277,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     log,
     now,
   });
-  const kivuli = new KivuliService({ db, integrations, intel, responses, risk, events: domainEvents, publicUrl: config.http.publicUrl, log, now });
+  const kivuli = new KivuliService({ db, integrations, intel, responses, risk, events: domainEvents, publicUrl: config.http.publicUrl, passkeyDomain: keys.domain, log, now });
   integrations.attachKivuli(kivuli);
   const appControl = new AppControlService(now);
   const m365 = new M365Service({ db, secrets: secretStore, fetch: fetchImpl, dns: deps.dns ?? systemDnsResolver(), now });
@@ -302,6 +306,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     bus,
     metrics,
     auth,
+    keys,
     secrets,
     secretStore,
     risk,
@@ -445,7 +450,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
       }
     }
     if (request.auth.mfaSetupRequired && !isPublic && !MFA_SETUP_ROUTES.has(request.routeOptions.url ?? "")) {
-      throw new HttpError(403, "mfa_enrollment_required", "Your account requires multi-factor authentication. Set up your authenticator app to continue.");
+      throw new HttpError(403, "mfa_enrollment_required", "Set up your key to continue.");
     }
     void reply;
   });
@@ -470,7 +475,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     const tenantId = request.auth?.tenantId ?? request.auditState?.tenantId;
     if (!tenantId) return payload;
     const outcome: AuditOutcome = status < 400 ? "success" : status === 401 || status === 403 ? "denied" : "failure";
-    const action = typeof routeConfig?.audit === "string" ? routeConfig.audit : `${request.method.toLowerCase()} ${request.routeOptions.url ?? request.url.split("?")[0]}`;
+    const action = request.auditState?.action ? request.auditState.action : typeof routeConfig?.audit === "string" ? routeConfig.audit : `${request.method.toLowerCase()} ${request.routeOptions.url ?? request.url.split("?")[0]}`;
     try {
       await db.withTenant(tenantId, (tx) =>
         writeAudit(tx, actorFromRequest(request, tenantId), {
@@ -479,7 +484,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
           targetKind: request.auditState.targetKind ?? null,
           targetId: request.auditState.targetId ?? ((request.params as Record<string, string> | undefined)?.id ?? null),
           outcome,
-          details: { status, ...(request.auditState.details ?? {}) },
+          details: { status, ...(request.auditState.details ?? {}), ...(request.auditState.confirmedWith ? { confirmedWith: request.auditState.confirmedWith } : {}) },
         }),
       );
       request.auditState.recorded = true;
@@ -490,6 +495,8 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
   });
 
   app.addHook("onResponse", async (request, reply) => {
+    const changed = request.auth && UNSAFE_METHODS.has(request.method) && reply.statusCode < 300;
+    if (changed && STAFF_ROUTES.test(request.routeOptions.url ?? "")) kivuli.staffChanged(request.auth!.tenantId);
     metrics.httpDuration.observe({ method: request.method, route: request.routeOptions.url ?? "unmatched", status_code: String(reply.statusCode) }, reply.elapsedTime / 1000);
   });
 
@@ -506,6 +513,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     await bus.drain();
     searchIndexer?.stop();
     await domainEvents.drain();
+    await kivuli.idle();
     domainEvents.close();
     await scheduler.stop();
   });
@@ -513,8 +521,11 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
   return { app, services };
 }
 
-/** What a user who must still set up MFA may call: their profile, the MFA setup itself and sign-out. */
-const MFA_SETUP_ROUTES = new Set(["/auth/me", "/auth/mfa/totp/enroll", "/auth/mfa/totp/confirm"].map((path) => `/api/${API_VERSION}${path}`));
+/** What someone who must still set up a key or an app may call: their profile, the setup itself and sign-out. */
+const MFA_SETUP_ROUTES = new Set(["/auth/me", "/auth/keys", "/auth/keys/new", "/auth/mfa/totp/enroll", "/auth/mfa/totp/confirm"].map((path) => `/api/${API_VERSION}${path}`));
+
+/** Changes to someone's account, roles, team or keys: Kivuli follows this staff list. */
+const STAFF_ROUTES = new RegExp(`^/api/${API_VERSION}/(users|teams|auth/keys)(/:.*)?$`);
 
 async function authenticate(services: AppServices, request: FastifyRequest) {
   const header = request.headers.authorization;

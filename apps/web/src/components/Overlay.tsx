@@ -5,18 +5,30 @@ import { createPortal } from "react-dom";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { IconButton } from "./Button";
 
+/** Open overlays, the topmost last: Escape closes only that one. */
+const openOverlays: symbol[] = [];
+
 function useEscape(open: boolean, onClose: () => void) {
+  const close = useRef(onClose);
+  useEffect(() => {
+    close.current = onClose;
+  });
   useEffect(() => {
     if (!open) return;
+    const me = Symbol("overlay");
+    openOverlays.push(me);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && openOverlays.at(-1) === me) {
         e.stopPropagation();
-        onClose();
+        close.current();
       }
     };
     document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      openOverlays.splice(openOverlays.indexOf(me), 1);
+    };
+  }, [open]);
 }
 
 export interface DrawerProps {

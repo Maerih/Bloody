@@ -53,7 +53,7 @@ export async function sandboxRoutes(app: FastifyInstance, s: AppServices): Promi
     await s.db.withTenant(auth.tenantId, (tx) => s.auth.revokeSession(tx, auth.sessionId!, "sandbox_exit"));
     const own = request.cookies[RETURN_COOKIE];
     void reply.clearCookie(RETURN_COOKIE, { path: "/", secure: s.config.http.cookieSecure, sameSite: "lax", httpOnly: true });
-    const restored = own ? await s.auth.authenticateSessionCookie(own) : null;
+    const restored = own ? await s.auth.authenticateSessionCookie(own, { allowStale: true }) : null;
     if (!restored?.sessionId) {
       clearSessionCookies(s, reply);
       return { restored: false };

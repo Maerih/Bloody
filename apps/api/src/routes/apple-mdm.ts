@@ -3,7 +3,7 @@ import { z } from "zod";
 import { AppleEnrollmentInput, AppleMdmPolicyInput, ApplePushCertificateInput, Uuid } from "@bloody/contracts";
 import { recordAudit } from "../audit/audit.js";
 import { actorId, requireAuth, requirePermission, requirePerson } from "../auth/rbac.js";
-import { requireRecentMfa } from "../auth/step-up.js";
+import { confirmAction } from "../auth/step-up.js";
 import type { AppServices } from "../context.js";
 import type { Queryable } from "../db/pool.js";
 import { notFound } from "../http/errors.js";
@@ -37,7 +37,7 @@ export async function appleMdmRoutes(app: FastifyInstance, s: AppServices): Prom
   app.put("/mobile/apple/certificate", { config: { ...mdm, audit: false } }, async (request) => {
     const auth = requirePermission(request, "integration:write", null);
     requirePerson(request);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "replace the Apple push certificate");
     const body = parse(ApplePushCertificateInput, request.body);
     const view = await s.appleMdm.saveCertificate(auth.tenantId, body.certificatePem, body.privateKeyPem, actorId(auth));
     await s.db.withTenant(auth.tenantId, (tx) => recordAudit(tx, request, { action: "mobile.apple_certificate_uploaded", targetKind: "account", targetId: auth.tenantId, details: { topic: view.topic, expiresAt: view.expiresAt } }));
@@ -47,7 +47,7 @@ export async function appleMdmRoutes(app: FastifyInstance, s: AppServices): Prom
   app.delete("/mobile/apple/certificate", { config: { ...mdm, audit: false } }, async (request) => {
     const auth = requirePermission(request, "integration:write", null);
     requirePerson(request);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "remove the Apple push certificate");
     return s.db.withTenant(auth.tenantId, async (tx) => {
       await s.appleMdm.removeCertificate(tx);
       await recordAudit(tx, request, { action: "mobile.apple_certificate_removed", targetKind: "account", targetId: auth.tenantId });

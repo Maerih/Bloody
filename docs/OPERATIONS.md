@@ -55,8 +55,8 @@ Kubernetes ≥ 1.30 (the `preStop.sleep` action).
 These are the environment variables and endpoints the deployment provides to the API image
 (`bloody/api`). Names are those read by `apps/api/src/config.ts`. `BLOODY_`-prefixed aliases
 are accepted for `JWT_SECRET`, `ENCRYPTION_KEY`, `ENCRYPTION_KEY_VERSION`,
-`ENCRYPTION_PREVIOUS_KEYS`, `CORS_ORIGINS`, `PUBLIC_URL`, `COOKIE_SECURE`, `TRUST_PROXY` and
-`METRICS_TOKEN`. Blank values mean "unset".
+`ENCRYPTION_PREVIOUS_KEYS`, `CORS_ORIGINS`, `PUBLIC_URL`, `PASSKEY_DOMAIN`, `COOKIE_SECURE`,
+`TRUST_PROXY` and `METRICS_TOKEN`. Blank values mean "unset".
 
 **Consumed by the API today**
 
@@ -71,6 +71,7 @@ are accepted for `JWT_SECRET`, `ENCRYPTION_KEY`, `ENCRYPTION_KEY_VERSION`,
 | `JWT_SECRET`, `JWT_ISSUER`, `JWT_AUDIENCE`, `ACCESS_TOKEN_TTL_SECONDS`, `SESSION_TTL_HOURS`, `SESSION_IDLE_MINUTES` | Sessions and tokens | Secret plus defaults |
 | `ENCRYPTION_KEY`, `ENCRYPTION_KEY_VERSION`, `ENCRYPTION_PREVIOUS_KEYS` | AES-256-GCM keys for `credentialRef` secrets (rotation: see Runbooks) | Secret (KMS-wrapped) |
 | `PUBLIC_URL`, `CORS_ORIGINS`, `COOKIE_SECURE`, `TRUST_PROXY` | Origin, CORS allow-list (never `*`), cookie flags, proxy trust | ConfigMap |
+| `PASSKEY_DOMAIN` | Domain that phone keys belong to: the host of `PUBLIC_URL` unless set. Use the parent domain, the same as in Kivuli, for one key on both. **Changing it later voids every phone key** | ConfigMap |
 | `RATE_LIMIT_PER_MINUTE`, `LOGIN_*`, `BODY_LIMIT_BYTES` | Abuse protection | Defaults |
 | `INGEST_MAX_BATCH`, `INGEST_BODY_LIMIT_BYTES`, `INGEST_MAX_EVENT_AGE_DAYS`, `PIPELINE_ENABLED` | Ingest limits; in-process analytics pipeline on/off | ConfigMap |
 | `SMTP_*` | Platform default mail server. Optional: each account can set its own under Settings → Email server, which takes precedence | ConfigMap plus secret |
@@ -369,7 +370,9 @@ Platform configuration:
       exact UI origin.
 - [ ] `METRICS_TOKEN` set (or metrics reachable only from `monitoring`, as enforced by
       NetworkPolicy).
-- [ ] SSO through OIDC; MFA (TOTP) mandatory for local administrator accounts; API keys only for
+- [ ] `PUBLIC_URL` is the exact address people open (keys are tied to it) and `PASSKEY_DOMAIN` is
+      decided before anyone registers a key.
+- [ ] SSO through OIDC; a key or an authenticator app for every local account; API keys only for
       service principals (`api_service`), least privilege, rotated at least every 90 days.
 
 Database:
@@ -432,7 +435,7 @@ here to match against client devices, answers "what is known about this?" for an
 turns leaked accounts it finds into incidents. Bloody makes every call; Kivuli never connects
 to Bloody.
 
-1. In Kivuli: Admin → Bloody link → *Make a key* (administrator).
+1. In Kivuli: Admin → Bloody link → *Make the key* (administrator).
 2. Here: Integrations → Engine catalog → Kivuli. The address is Kivuli's own, followed by
    `/api`, for example `https://kivuli.example.org/api`. Paste the key. Leave the connection
    tenant-wide: leaks find their organisation by its domains.
@@ -453,7 +456,31 @@ What to expect:
 - Remediating or closing the incident marks the accounts remediated in Kivuli.
 - Only staff with tenant-wide `intel:read` can ask Kivuli about a value, because its answers can
   name other clients.
-- Link one Bloody account only. A second would replace the first one's organisations in Kivuli.
+- Link one Bloody account only. A second would replace the first one's organisations and staff
+  in Kivuli.
+
+**One staff list.** Everyone with a tenant-wide role here is listed on Kivuli's Bloody link page.
+A Kivuli administrator presses *Give access* once per person and picks their role there. Then:
+
+- *Open Kivuli* appears in that person's main menu here, and takes them there with one touch.
+- With the same `PASSKEY_DOMAIN` on both servers, the phone key they use here also opens Kivuli
+  directly. A browser's own key does not travel; *Open Kivuli* still works.
+- Disabling someone here, removing their tenant-wide role or signing them out everywhere does the
+  same in Kivuli at once, or within a scheduler tick if Kivuli was unreachable.
+- Kivuli's own last administrator is never closed from here.
+- The link key can open every linked Kivuli account, so guard it like an administrator's. It is
+  stored encrypted here and never shown again; *Disconnect* in Kivuli ends it at once.
+
+Update Kivuli before Bloody: the staff list needs Kivuli's side to exist.
+
+### When someone cannot sign in
+
+- Lost one key: they use another, or their spare on paper, and remove the lost one under
+  Preferences.
+- Lost everything: Settings → Users → *Registration link*, with *Start over*. Old keys and the old
+  app are forgotten when the link is used.
+- No administrator can get in: `pnpm admin sign-in-link --email admin@example.com [--reset]` on
+  the server prints a link that works once.
 
 ## Upgrades and upstream updates
 

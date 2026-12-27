@@ -185,7 +185,8 @@ describe("TOTP multi-factor authentication", () => {
     expect((await client.post("/auth/mfa/totp/confirm", { code: "000000" })).status).toBe(400);
     const confirm = await client.post("/auth/mfa/totp/confirm", { code: totp(secret, Date.now()) });
     expect(confirm.status).toBe(200);
-    expect(confirm.body).toEqual({ mfaEnabled: true });
+    expect(confirm.body.mfaEnabled).toBe(true);
+    expect(confirm.body.recoveryCodes).toHaveLength(10);
 
     const challenge = await call(t.app, "POST", "/auth/login", { body: { email: user.email, password: TEST_PASSWORD } });
     expect(challenge.status).toBe(200);

@@ -64,6 +64,18 @@ Known follow-ups from the infra report:
 - ~~a Valkey-backed rate limiter~~ (DONE: shared across replicas, fail-open, tested with two replicas);
 - ~~OTel SDK instrumentation~~ (DONE: request tracing over OTLP/HTTP with traceparent propagation; tested in-memory and against a live OTLP receiver).
 
+## Link with Kivuli, and sign-in with keys (December 2026)
+
+- **Kivuli link:** indicators in, "what does Kivuli know about this?", and leaked accounts turned into incidents
+  whose client email waits for approval.
+- **Keys instead of passwords:** a phone or computer that checks its owner, a browser's own key with an
+  authenticator app, or a spare on paper. New people get a one-time link. Risky actions ask for the key again.
+  Nothing to buy, no added dependency.
+- **One staff list:** Bloody holds it; Kivuli follows it. *Open Kivuli* in the main menu.
+- The top bar and the Command Center fit a phone's screen.
+
+Next: one client list for both, then Kivuli's agent across both, then connected devices.
+
 ## How to resume
 
 Open a development session on this repository and branch (`maerih/bloody`), then follow:

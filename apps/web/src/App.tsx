@@ -5,8 +5,12 @@ import { isApiError } from "./api/client";
 import { buildAppRoutes } from "./app/routes";
 import { ThemeProvider } from "./app/theme";
 import { AuthenticatedApp, AuthRedirectBridge, FullPageStatus } from "./layout/AuthenticatedApp";
+import { StepUpDialog } from "./layout/StepUpDialog";
 
 const LoginPage = lazy(() => import("./pages/LoginPage"));
+const RegisterPage = lazy(() => import("./pages/RegisterPage"));
+const KeySetupPage = lazy(() => import("./pages/KeySetupPage"));
+const PhonePage = lazy(() => import("./pages/PhonePage"));
 const NotFoundPage = lazy(() => import("./pages/NotFoundPage"));
 const LearnPage = lazy(() => import("./pages/LearnPage"));
 const CaughtPage = lazy(() => import("./pages/CaughtPage"));
@@ -38,38 +42,23 @@ export function AppProviders({ children, queryClient }: { children: ReactNode; q
   );
 }
 
-/** Route table: public /login, everything else behind the session gate and app shell. */
+const alone = (page: ReactNode) => <Suspense fallback={<FullPageStatus>{null}</FullPageStatus>}>{page}</Suspense>;
+
+/** Route table: signing in and the personal links stand alone; everything else is behind the session gate and app shell. */
 export function AppRoutes() {
   const routes = useMemo(() => buildAppRoutes(), []);
   return (
     <>
       <AuthRedirectBridge />
+      <StepUpDialog />
       <Routes>
-        <Route
-          path="/login"
-          element={
-            <Suspense fallback={<FullPageStatus>{null}</FullPageStatus>}>
-              <LoginPage />
-            </Suspense>
-          }
-        />
+        <Route path="/login" element={alone(<LoginPage />)} />
+        <Route path="/register" element={alone(<RegisterPage />)} />
+        <Route path="/setup" element={alone(<KeySetupPage />)} />
+        <Route path="/phone" element={alone(<PhonePage />)} />
         {/* Security awareness learners: the personal link is the credential, no account. */}
-        <Route
-          path="/learn/:token"
-          element={
-            <Suspense fallback={<FullPageStatus>{null}</FullPageStatus>}>
-              <LearnPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="/caught/:token"
-          element={
-            <Suspense fallback={<FullPageStatus>{null}</FullPageStatus>}>
-              <CaughtPage />
-            </Suspense>
-          }
-        />
+        <Route path="/learn/:token" element={alone(<LearnPage />)} />
+        <Route path="/caught/:token" element={alone(<CaughtPage />)} />
         <Route element={<AuthenticatedApp />}>
           {routes.map((r) => (
             <Route key={r.path} path={r.path} element={r.element} />

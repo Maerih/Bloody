@@ -68,7 +68,7 @@ export function TopBar() {
         <button
           type="button"
           onClick={contactSales}
-          className="inline-flex h-7 items-center gap-1 rounded bg-primary px-2.5 text-sm font-medium text-white hover:bg-primary-hover"
+          className="hidden h-7 items-center gap-1 rounded bg-primary px-2.5 text-sm font-medium text-white hover:bg-primary-hover sm:inline-flex"
         >
           <MessageCircle size={13} aria-hidden />
           Contact Sales
@@ -88,7 +88,8 @@ export function TopBar() {
         </Popover>
         <ThemeToggle />
         <NotificationsPanel />
-        <IconButton icon={Settings} label="Settings" tone="topbar" onClick={() => navigate("/settings")} />
+        {/* On a phone the bar has no room for what the menu also holds. */}
+        <IconButton icon={Settings} label="Settings" tone="topbar" className="max-sm:hidden" onClick={() => navigate("/settings")} />
         <HamburgerMenu />
       </div>
     </header>

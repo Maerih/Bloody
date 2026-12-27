@@ -17,6 +17,7 @@ import { searchRoutes } from "./search.js";
 import { teamRoutes } from "./teams.js";
 import { userRoutes } from "./users.js";
 import { agentRoutes } from "./agent.js";
+import { keyRoutes } from "./keys.js";
 import { mailServerRoutes } from "./mail-server.js";
 import { appControlRoutes } from "./app-control.js";
 import { m365Routes } from "./m365.js";
@@ -49,6 +50,7 @@ import { vulnerabilityRoutes } from "./vulnerabilities.js";
 export async function registerRoutes(app: FastifyInstance, services: AppServices): Promise<void> {
   await healthRoutes(app, services);
   await authRoutes(app, services);
+  await keyRoutes(app, services);
   await organizationRoutes(app, services);
   await userRoutes(app, services);
   await teamRoutes(app, services);

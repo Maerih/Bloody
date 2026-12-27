@@ -94,7 +94,8 @@ export function actorFromRequest(request: FastifyRequest, tenantId?: string): Au
  * a denied/failure record for the attempt.
  */
 export async function recordAudit(tx: Queryable, request: FastifyRequest, entry: AuditEntry): Promise<void> {
-  await writeAudit(tx, actorFromRequest(request), entry);
+  const how = request.auditState.confirmedWith;
+  await writeAudit(tx, actorFromRequest(request), how ? { ...entry, details: { ...entry.details, confirmedWith: how } } : entry);
   markAudited(tx, request);
 }
 

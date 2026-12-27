@@ -2,7 +2,13 @@ import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type pg from "pg";
+import { SYSTEM_ACTOR, writeAudit } from "../audit/audit.js";
+import { INVITE_HOURS, KeyService } from "../auth/keys.js";
+import { AuthService } from "../auth/service.js";
+import type { AppConfig } from "../config.js";
+import { SecretBox } from "../security/crypto.js";
 import { hashPassword, verifyPassword } from "../security/passwords.js";
+import { Database } from "./pool.js";
 
 /** The password every demo login is seeded with (seed-dev.ts) — publicly known. */
 export const DEMO_PASSWORD = "ChangeMe!123";
@@ -13,6 +19,8 @@ export const DEMO_PASSWORD = "ChangeMe!123";
  *
  *   pnpm admin create-account --name "Acme SOC" --email admin@acme.example [--kind mssp|enterprise]
  *   pnpm admin reset-password --email admin@acme.example
+ *   pnpm admin sign-in-link --email admin@acme.example [--reset]   a link to register a key; --reset forgets
+ *                                             everything they signed in with (keys, app, password)
  *   pnpm admin status
  *   pnpm admin agent-key --account <slug>     print the SCIAT Agent account key and organization keys
  *   pnpm admin sandbox-setup --account <slug> use this account as the read-only Demo Sandbox
@@ -126,6 +134,24 @@ export async function resetPassword(pool: pg.Pool, rawEmail: string): Promise<st
   }
 }
 
+/**
+ * A one-time link where someone registers a key: for the first administrator, and for one who lost
+ * every key. `reset` also forgets their keys, authenticator app and password and signs them out.
+ */
+export async function signInLink(db: Database, config: AppConfig, rawEmail: string, reset: boolean): Promise<string> {
+  const auth = new AuthService(db, config, new SecretBox(config.encryption.keys, config.encryption.activeVersion));
+  const keys = new KeyService(db, auth, config);
+  const found = await auth.lookupEmail(rawEmail);
+  if (!found) throw new Error(`no user with email ${rawEmail.trim().toLowerCase()}`);
+  return db.withTenant(found.tenantId, async (tx) => {
+    if (reset) await keys.resetSignIn(tx, found.userId);
+    const { rows } = await tx.query<{ status: string }>("SELECT status FROM users WHERE id = $1", [found.userId]);
+    if (rows[0]?.status === "disabled") throw new Error("this account is disabled; enable it first");
+    await writeAudit(tx, SYSTEM_ACTOR(found.tenantId, "admin-cli"), { action: "auth.link_created", targetKind: "user", targetId: found.userId, details: { purpose: "invite", reset } });
+    return keys.makeLink(tx, { id: found.userId, tenantId: found.tenantId }, "invite", null);
+  });
+}
+
 export async function accountSummary(pool: pg.Pool): Promise<{ accounts: number; users: number; demo: boolean; demoPasswordUsers: string[] }> {
   const { rows } = await pool.query<{ accounts: number; users: number; demo: boolean }>(
     `SELECT (SELECT count(*)::int FROM accounts) AS accounts, (SELECT count(*)::int FROM users) AS users,
@@ -146,7 +172,7 @@ async function main(): Promise<void> {
   const { loadDotEnv } = await import("../env-file.js");
   loadDotEnv();
   const { loadConfig } = await import("../config.js");
-  const { createPool, Database } = await import("./pool.js");
+  const { createPool } = await import("./pool.js");
   const config = loadConfig();
   const [command, ...rest] = process.argv.slice(2);
   const arg = (name: string) => {
@@ -172,6 +198,13 @@ async function main(): Promise<void> {
         if (!email) throw new Error("usage: reset-password --email admin@company.example");
         const password = await resetPassword(pool, email);
         console.log(`new password for ${email.toLowerCase()}: ${password}\n  (shown once; all of their sessions were signed out)`);
+        break;
+      }
+      case "sign-in-link": {
+        const email = arg("--email");
+        if (!email) throw new Error("usage: sign-in-link --email admin@company.example [--reset]");
+        const url = await signInLink(new Database(pool, pool), config, email, rest.includes("--reset"));
+        console.log(`open this link within ${INVITE_HOURS} hours, on the device that should hold the key (it works once):\n  ${url}`);
         break;
       }
       case "mark-paid": {
@@ -235,7 +268,7 @@ async function main(): Promise<void> {
         break;
       }
       default:
-        throw new Error("commands: create-account, reset-password, status, mark-paid, generate-invoices, agent-key, sandbox-setup");
+        throw new Error("commands: create-account, reset-password, sign-in-link, status, mark-paid, generate-invoices, agent-key, sandbox-setup");
     }
   } finally {
     await pool.end();

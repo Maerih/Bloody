@@ -109,12 +109,35 @@ Every mutating call writes an `audit_log` row (actor, tenant, org, action, targe
 
 ## 7. Security of the platform
 
-Argon2id passwords, short-lived JWT + rotating session, MFA-ready (TOTP), SSO via OIDC,
+Sign-in with keys (below), Argon2id passwords as the older way in, short-lived JWT + rotating
+session that can be ended at once, TOTP, SSO via OIDC,
 API keys hashed (sha256) with prefix lookup, secrets referenced by `credentialRef` and stored
 encrypted (AES-256-GCM, key from KMS/env) — never returned by the API, rate limiting, helmet
 security headers, CORS allow-list, CSRF protection for cookie sessions (double-submit token),
 SSRF guard for user-supplied URLs (AI endpoints, webhooks: block link-local/metadata ranges
 unless explicitly allowed for local models), input validation, audit log, RLS, least privilege.
+
+**Keys** (`security/keys.ts`, `auth/keys.ts`, `routes/keys.ts`; tables `sign_in_keys`,
+`sign_in_links`). A key names its owner by itself, so nobody types an email address or a
+password, and only its public half is stored. Three kinds:
+
+* `passkey`: kept by a phone or computer that checks a fingerprint, face or PIN (WebAuthn).
+  It counts as both steps.
+* `browser`: kept by this browser, usable by its scripts but not readable. Needs a code from an
+  authenticator app as well.
+* `written`: a spare on paper. Needs a code as well.
+
+People get in for the first time with a one-time link from an administrator; the secret is
+after the `#` and only its hash is stored. A phone can open a computer: the phone shows which
+computer asks, and its owner types the two-digit number on the computer's screen. Risky actions
+ask for the key again, and the key signs that one request only (`auth/step-up.ts`). The
+verifiers are our own, on Node's `crypto`, with no added dependency.
+
+**One staff list with Kivuli** (`services/kivuli.ts`). Bloody holds it: everyone with a
+tenant-wide role, never a client's own login. The complete list goes to Kivuli every scheduler
+tick and at once after a change, with the public halves of their passkeys. Closing someone here
+closes them there. Nothing about sign-in comes back except who has access. *Open Kivuli* asks
+for a fresh confirmation, then for a one-time address that is good for a minute.
 
 ## 8. UI
 

@@ -18,6 +18,7 @@ import type { PhishingService } from "./services/phishing.js";
 import type { PaymentProvider } from "./billing/providers.js";
 import type { AttackPathEngine, RiskEngine } from "@bloody/engines";
 import type { ExternalAuthProvider } from "./auth/oidc.js";
+import type { KeyService } from "./auth/keys.js";
 import type { AuthService } from "./auth/service.js";
 import type { AppConfig } from "./config.js";
 import type { Database } from "./db/pool.js";
@@ -53,6 +54,8 @@ export interface AppServices {
   bus: EventBus;
   metrics: Metrics;
   auth: AuthService;
+  /** Sign-in keys, one-time challenges and confirmations of dangerous actions. */
+  keys: KeyService;
   secrets: SecretBox;
   /** Tenant credential store (credentialRef → plaintext), for AI providers, integrations, channels. */
   secretStore: SecretStore;

@@ -21,7 +21,7 @@ function useSectionStatus(): Record<string, ReactNode> {
   const effective = ai.data ? effectiveProvider(ai.data, session.organizationId) : null;
   const plan = PLANS[session.plan];
   return {
-    "/settings/users": users.data ? `${formatInteger(users.data.length)} users${teams.data ? ` · ${formatInteger(teams.data.length)} teams` : ""} · ${formatInteger(users.data.filter((u) => !u.mfaEnabled).length)} without MFA` : null,
+    "/settings/users": users.data ? `${formatInteger(users.data.length)} users${teams.data ? ` · ${formatInteger(teams.data.length)} teams` : ""} · ${formatInteger(users.data.filter((u) => u.hasPassword && !u.twoStep).length)} with a password alone` : null,
     "/settings/api-credentials": keys.data ? `${formatInteger(keys.data.filter((k) => k.active).length)} active key(s)` : null,
     "/settings/ai": ai.data ? (effective ? `Default: ${effective.name} · ${effective.model}` : <span className="text-sev-high">No model configured</span>) : null,
     "/settings/notifications": channels.data ? `${formatInteger(channels.data.filter((c) => c.enabled).length)} enabled channel(s)` : null,

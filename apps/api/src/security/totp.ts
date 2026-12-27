@@ -94,3 +94,24 @@ export function otpauthUri(params: { secret: string; account: string; issuer: st
   const q = new URLSearchParams({ secret: params.secret, issuer: params.issuer, algorithm: "SHA1", digits: "6", period: "30" });
   return `otpauth://totp/${label}?${q.toString()}`;
 }
+
+/** No i, l, o or u, so nothing can be misread. */
+const RECOVERY_LETTERS = "0123456789abcdefghjkmnpqrstvwxyz";
+
+/** Ten codes that each get someone in once when their phone is lost (60 random bits each). */
+export function generateRecoveryCodes(count = 10): string[] {
+  return Array.from({ length: count }, () =>
+    Array.from(randomBytes(12), (b) => RECOVERY_LETTERS[b & 31])
+      .join("")
+      .replace(/(.{4})(?=.)/g, "$1-"),
+  );
+}
+
+/** However it was typed: capitals, spaces and dashes do not matter. */
+export function normalizeRecoveryCode(code: string): string {
+  return code
+    .toLowerCase()
+    .replace(/o/g, "0")
+    .replace(/[il]/g, "1")
+    .replace(/[^0-9a-z]/g, "");
+}

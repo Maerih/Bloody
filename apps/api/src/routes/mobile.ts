@@ -3,7 +3,7 @@ import { z } from "zod";
 import { AndroidEnterpriseLinkInput, AndroidEnterpriseSignupInput, AndroidPolicyInput, AndroidServiceAccountInput, MobileEnrollmentTokenInput, Uuid } from "@bloody/contracts";
 import { SYSTEM_ACTOR, recordAudit, writeAudit } from "../audit/audit.js";
 import { actorId, requireAuth, requirePermission, requirePerson } from "../auth/rbac.js";
-import { requireRecentMfa } from "../auth/step-up.js";
+import { confirmAction } from "../auth/step-up.js";
 import type { AppServices } from "../context.js";
 import type { Queryable } from "../db/pool.js";
 import { HttpError, notFound } from "../http/errors.js";
@@ -32,7 +32,7 @@ export async function mobileRoutes(app: FastifyInstance, s: AppServices): Promis
   app.put("/mobile/android/account", { config: { ...mdm, audit: false } }, async (request) => {
     const auth = requirePermission(request, "integration:write", null);
     requirePerson(request);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "connect a Google account for Android devices");
     const { serviceAccountJson } = parse(AndroidServiceAccountInput, request.body);
     const view = await s.android.saveServiceAccount(auth.tenantId, serviceAccountJson, actorId(auth));
     await s.db.withTenant(auth.tenantId, (tx) =>
@@ -44,7 +44,7 @@ export async function mobileRoutes(app: FastifyInstance, s: AppServices): Promis
   app.delete("/mobile/android/account", { config: { ...mdm, audit: false } }, async (request) => {
     const auth = requirePermission(request, "integration:write", null);
     requirePerson(request);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "disconnect the Google account for Android devices");
     return s.db.withTenant(auth.tenantId, async (tx) => {
       await s.android.removeServiceAccount(tx);
       await recordAudit(tx, request, { action: "mobile.google_account_removed", targetKind: "account", targetId: auth.tenantId });
@@ -106,7 +106,7 @@ export async function mobileRoutes(app: FastifyInstance, s: AppServices): Promis
     const { organizationId } = parse(z.object({ organizationId: Uuid }), request.query);
     const auth = requirePermission(request, "asset:write", organizationId);
     requirePerson(request);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "unlink an organization's Android devices");
     await s.db.withTenant(auth.tenantId, async (tx) => {
       const e = await s.android.unlink(tx, organizationId);
       await recordAudit(tx, request, { action: "mobile.enterprise_unlinked", organizationId, targetKind: "organization", targetId: organizationId, details: { enterpriseName: e.enterpriseName } });

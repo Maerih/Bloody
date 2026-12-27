@@ -22,15 +22,21 @@ export function useStartMfaSetup() {
   return useMutation<TotpEnrollment, ApiError, void>({ mutationFn: () => api.post<TotpEnrollment>("/auth/mfa/totp/enroll") });
 }
 
+/** Turns the app on and returns the recovery codes. The profile is reloaded only once those are saved (`useMfaChanged`). */
 export function useConfirmMfaSetup() {
+  return useMutation<{ mfaEnabled: boolean; recoveryCodes: string[] }, ApiError, string>({ mutationFn: (code) => api.post("/auth/mfa/totp/confirm", { code }) });
+}
+
+export function useNewRecoveryCodes() {
+  return useMutation<{ recoveryCodes: string[] }, ApiError, void>({ mutationFn: () => api.post("/auth/mfa/recovery-codes") });
+}
+
+export function useMfaChanged(): () => void {
   const qc = useQueryClient();
-  return useMutation<{ mfaEnabled: boolean }, ApiError, string>({
-    mutationFn: (code) => api.post("/auth/mfa/totp/confirm", { code }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: queryKeys.me });
-      void qc.invalidateQueries({ queryKey: policyKey });
-    },
-  });
+  return () => {
+    void qc.invalidateQueries({ queryKey: queryKeys.me });
+    void qc.invalidateQueries({ queryKey: policyKey });
+  };
 }
 
 export function useTurnOffMfa() {

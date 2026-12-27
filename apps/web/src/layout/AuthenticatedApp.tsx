@@ -1,15 +1,15 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { setMfaSetupHandler, setUnauthorizedHandler } from "../api/client";
 import { queryKeys, useMe } from "../api/hooks";
+import type { MeResponse } from "../api/types";
 import { SessionProvider } from "../app/session";
 import { UiProvider } from "../app/ui";
 import { LogoMark } from "../components/Logo";
 import { ErrorState } from "../components/ErrorState";
 import { MfaRequiredScreen } from "../features/mfa/MfaRequiredScreen";
 import { AppShell } from "./AppShell";
-import { StepUpDialog } from "./StepUpDialog";
 
 /**
  * Registers the global 401 handler: drop every cached query (no tenant data outlives the
@@ -45,6 +45,8 @@ export function AuthenticatedApp() {
   const me = useMe();
   const location = useLocation();
   const qc = useQueryClient();
+  // Who is setting up their key or app. Kept until they are done: a new spare key is on screen after the server is satisfied.
+  const [settingUp, setSettingUp] = useState<MeResponse | null>(null);
   // The account may start requiring MFA mid-session: reload the profile to show the setup screen.
   useEffect(() => setMfaSetupHandler(() => void qc.invalidateQueries({ queryKey: queryKeys.me })), [qc]);
 
@@ -67,14 +69,12 @@ export function AuthenticatedApp() {
       </FullPageStatus>
     );
   }
-  if (me.data.user?.mfaSetupRequired) {
-    return <MfaRequiredScreen me={me.data} onDone={() => void me.refetch()} />;
-  }
+  if (me.data.user?.mfaSetupRequired && !settingUp) setSettingUp(me.data);
+  if (settingUp) return <MfaRequiredScreen me={settingUp} onDone={() => void me.refetch().then(() => setSettingUp(null))} />;
   return (
     <SessionProvider me={me.data}>
       <UiProvider>
         <AppShell />
-        <StepUpDialog />
       </UiProvider>
     </SessionProvider>
   );

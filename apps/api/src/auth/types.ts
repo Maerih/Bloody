@@ -13,10 +13,12 @@ export interface AuthContext {
   /** Cookie-authenticated unsafe requests must carry a valid CSRF token. */
   csrfProtected: boolean;
   /**
-   * The account requires MFA and this password-signed-in user has not set it up yet: only the
-   * MFA setup endpoints (and sign-out) answer until they do.
+   * This person must first set up a key or an authenticator app (the account requires it, or they
+   * came through a registration link): only the setup endpoints and sign-out answer until they do.
    */
   mfaSetupRequired?: boolean;
+  /** Opened with a registration link: this session may only register a key. */
+  registering?: boolean;
 }
 
 export interface AuditState {
@@ -29,6 +31,8 @@ export interface AuditState {
   targetId?: string;
   details?: Record<string, unknown>;
   actorLabel?: string;
+  /** How the person confirmed this exact action (a key's name, or "code"). */
+  confirmedWith?: string;
 }
 
 declare module "fastify" {

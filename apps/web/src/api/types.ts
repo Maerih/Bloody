@@ -68,10 +68,26 @@ export interface MeResponse {
   /** Named account team (CSM / sales engineer) when the account has one assigned. */
   accountTeam?: AccountTeamMember[] | null;
   /** The browser session (method "sandbox" while exploring the demo sandbox). */
-  session?: { id: string; method: "password" | "oidc" | "sandbox"; mfaVerified: boolean } | null;
+  session?: { id: string; method: SessionMethod; mfaVerified: boolean } | null;
   /** The signed-in person (absent for API keys). */
-  user?: { id: string; email: string; displayName: string | null; mfaEnabled: boolean; mfaSetupRequired?: boolean } | null;
+  user?: {
+    id: string;
+    email: string;
+    displayName: string | null;
+    mfaEnabled: boolean;
+    hasPasskey?: boolean;
+    hasPassword?: boolean;
+    keys?: number;
+    /** Only setting up a key or an app is possible until this is done. */
+    mfaSetupRequired?: boolean;
+    /** Came through a registration link and has not made a key yet. */
+    registering?: boolean;
+    /** Has an account in Kivuli too, so "Open Kivuli" works. */
+    kivuli?: boolean;
+  } | null;
 }
+
+export type SessionMethod = "password" | "oidc" | "sandbox" | "key" | "phone" | "link";
 
 export interface EntitlementView extends Entitlement {
   /** When a lapsed trial's agents/integrations are automatically removed, if scheduled. */
@@ -81,8 +97,10 @@ export interface EntitlementView extends Entitlement {
 export interface LoginRequest {
   email: string;
   password: string;
-  /** TOTP code when the account enforces MFA. */
+  /** Code from the authenticator app, or a recovery code. */
   totp?: string;
+  /** Ties the session to this browser. */
+  browserKey?: string;
 }
 
 /** POST /auth/login — the session itself lives in an httpOnly cookie. */
@@ -179,6 +197,16 @@ export interface UserSummary {
   locked?: boolean;
   createdAt?: string;
   teams?: { id: string; name: string; memberRole: string }[];
+  hasPassword?: boolean;
+  /** Signs in with something better than a password alone. */
+  twoStep?: boolean;
+  keys?: number;
+}
+
+/** A link that opens someone's account once, to register a key there. */
+export interface AccessLink {
+  url: string;
+  hours: number;
 }
 
 /** POST /reports/generate */

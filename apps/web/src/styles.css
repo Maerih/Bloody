@@ -160,3 +160,33 @@ html[data-density="compact"] .bl-table td {
   padding-bottom: 0.2rem;
   font-size: 0.8125rem;
 }
+
+/* A new key is cut once, from its tip to its head. */
+@keyframes key-cut {
+  from {
+    clip-path: inset(-10% 0 -10% 66%);
+    opacity: 0.4;
+  }
+  to {
+    clip-path: inset(-10% 0 -10% 0);
+    opacity: 1;
+  }
+}
+.key-cut {
+  animation: key-cut 0.9s cubic-bezier(0.3, 0, 0.2, 1) both;
+}
+
+/* A spare key on paper: only the sheet is printed. */
+.print-sheet {
+  display: none;
+}
+@media print {
+  body:has(> .print-sheet) > :not(.print-sheet) {
+    display: none !important;
+  }
+  .print-sheet {
+    display: block;
+    color: #000;
+    background: #fff;
+  }
+}

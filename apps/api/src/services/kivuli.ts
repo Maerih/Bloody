@@ -1,4 +1,7 @@
-import { kivuliContext, kivuliRef, pullHandoffs, pullKivuliIndicators, reportHandoff, sendOrganisations, KIVULI_SOURCE, type EngineClient, type IndicatorRecord, type KivuliContext, type KivuliHandoff, type KivuliReport } from "@bloody/adapters";
+import {
+  EngineError, kivuliContext, kivuliRef, openKivuli, pullHandoffs, pullKivuliIndicators, reportHandoff, sendOrganisations, sendStaff, KIVULI_SOURCE,
+  type EngineClient, type IndicatorRecord, type KivuliColleague, type KivuliContext, type KivuliHandoff, type KivuliReport,
+} from "@bloody/adapters";
 import type { IndicatorType } from "@bloody/contracts";
 import { normalizeIndicatorValue, type RiskEngine } from "@bloody/engines";
 import { SYSTEM_ACTOR } from "../audit/audit.js";
@@ -22,6 +25,9 @@ import type { ResponseService } from "./response.js";
  *    organization an analyst chose in Kivuli, plus a message to the client asking for the
  *    password reset that waits for approval. Progress is reported back until it is resolved.
  *  - Context, on request: what Kivuli knows about one observable.
+ *  - Staff, every tick and at once when someone changes: this is the staff list for both
+ *    platforms. Kivuli lets in the people an administrator there linked, with the same phone key
+ *    or by "Open Kivuli" here, and closes their account when it is closed here.
  */
 
 const INDICATOR_INTERVAL_MS = 60 * 60_000;
@@ -39,6 +45,8 @@ export interface KivuliServiceDeps {
   risk: RiskEngine;
   events: DomainEventBus;
   publicUrl: string;
+  /** The domain passkeys belong to: Kivuli can use them only when it names the same one. */
+  passkeyDomain: string;
   log: PipelineLogger;
   now: () => number;
 }
@@ -118,7 +126,14 @@ export function resetRequest(h: KivuliHandoff): { subject: string; body: string 
   };
 }
 
+/** Roles that make nobody a colleague, even when they cover every organization. */
+const NOT_STAFF = ["customer_viewer", "api_service", "demo_viewer"];
+/** Someone else ended these sessions, so Kivuli ends its own from before then too. */
+const ENDED_BY_ADMIN = ["signed_out_by_admin", "sign_in_reset", "password_reset", "mfa_reset"];
+
 export class KivuliService {
+  private readonly turns = new Map<string, Promise<unknown>>();
+
   constructor(private readonly deps: KivuliServiceDeps) {}
 
   /** Called by the scheduler. Returns how many connections were contacted. */
@@ -154,14 +169,14 @@ export class KivuliService {
   }
 
   /** Everything at once: the sync button, and the hourly run. */
-  async sync(tenantId: string, row: Row): Promise<{ summary: UpsertSummary; message: string; report: Record<string, unknown> }> {
+  async sync(tenantId: string, row: Row): Promise<{ summary: UpsertSummary; message: string; state: Record<string, unknown>; report: Record<string, unknown> }> {
     const client = await this.deps.integrations.kivuliClient(tenantId, row);
     const leaks = await this.exchange(tenantId, row, client);
     const { summary, withdrawn, matches } = await this.indicators(tenantId, (row.organization_id as string | null) ?? null, client);
     const parts = [`${summary.created} new, ${summary.updated} updated and ${withdrawn} withdrawn indicator(s)`];
     if (matches > 0) parts.push(`${matches} match(es) in recent events`);
     if (leaks.created > 0) parts.push(`${leaks.created} incident(s) opened from leaked accounts`);
-    return { summary, message: parts.join(", "), report: { received: summary.received, created: summary.created, updated: summary.updated, revoked: withdrawn, skipped: summary.skipped.length, matches, incidents: leaks.created } };
+    return { summary, message: parts.join(", "), state: leaks.linked ? { staff: leaks.linked } : {}, report: { received: summary.received, created: summary.created, updated: summary.updated, revoked: withdrawn, skipped: summary.skipped.length, matches, incidents: leaks.created } };
   }
 
   /** What Kivuli knows about one observable, or that it is not connected. */
@@ -177,6 +192,83 @@ export class KivuliService {
       }
       throw new HttpError(502, "kivuli_unreachable", "Kivuli could not answer just now. Try again in a minute.");
     }
+  }
+
+  // ─── Staff ───────────────────────────────────────────────────────────────
+
+  /** A one-time address that signs this person in to Kivuli. The caller has just checked who they are. */
+  async open(tenantId: string, userId: string): Promise<string> {
+    const row = await this.ownConnection(tenantId);
+    if (!row) throw new HttpError(409, "kivuli_not_connected", "Kivuli is not connected. An administrator connects it under Integrations.");
+    try {
+      return await openKivuli(await this.deps.integrations.kivuliClient(tenantId, row), userId);
+    } catch (err) {
+      if (err instanceof EngineError && err.details.status === 404) throw new HttpError(409, "kivuli_no_access", "You have no Kivuli account yet. An administrator gives you one in Kivuli, on its Bloody link page.");
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(502, "kivuli_unreachable", "Kivuli could not answer just now. Try again in a minute.");
+    }
+  }
+
+  /** Someone's account or keys changed: tell Kivuli now instead of at the next tick, which is also the retry. */
+  staffChanged(tenantId: string): void {
+    void this.tellStaffNow(tenantId).catch((err: unknown) => this.deps.log.warn({ err: err instanceof Error ? err.message : String(err) }, "telling Kivuli about a staff change failed; it is told again on the next run"));
+  }
+
+  /** Everything still being said has been said. */
+  async idle(): Promise<void> {
+    await Promise.allSettled(this.turns.values());
+  }
+
+  private async tellStaffNow(tenantId: string): Promise<void> {
+    await this.inTurn(tenantId, async () => {
+      const row = await this.ownConnection(tenantId);
+      if (row) await this.tellStaff(tenantId, row, await this.deps.integrations.kivuliClient(tenantId, row));
+    });
+  }
+
+  /** One list at a time: an older one arriving last would reopen an account that was just closed. */
+  private inTurn<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
+    const turn = (this.turns.get(tenantId) ?? Promise.resolve()).then(fn, fn);
+    this.turns.set(tenantId, turn);
+    const done = () => void (this.turns.get(tenantId) === turn && this.turns.delete(tenantId));
+    turn.then(done, done);
+    return turn;
+  }
+
+  private async tellStaff(tenantId: string, row: Row, client: EngineClient): Promise<string[] | null> {
+    const people = await this.staff(tenantId);
+    if (people.length === 0) return null;
+    const linked = await sendStaff(client, { people, passkey_domain: this.deps.passkeyDomain, address: this.deps.publicUrl });
+    await this.deps.db.withTenant(tenantId, (tx) =>
+      tx.query("UPDATE integrations SET sync_state = sync_state || jsonb_build_object('staff', $2::jsonb) WHERE id = $1 AND sync_state->'staff' IS DISTINCT FROM $2::jsonb", [row.id, JSON.stringify(linked)]),
+    );
+    return linked;
+  }
+
+  /** Everyone with a role across all organizations, their own or through a team. Client users are never on this list. */
+  private async staff(tenantId: string): Promise<KivuliColleague[]> {
+    const { rows } = await this.deps.db.withTenant(tenantId, (tx) =>
+      tx.query<{ id: string; email: string; display_name: string | null; active: boolean; keys: KivuliColleague["keys"]; signed_out_at: string | Date | null }>(
+        `SELECT u.id, u.email, u.display_name, u.status <> 'disabled' AS active,
+                coalesce((SELECT jsonb_agg(jsonb_build_object('id', k.credential_id, 'public_key', k.public_key, 'name', k.name, 'synced', k.synced) ORDER BY k.created_at)
+                            FROM sign_in_keys k WHERE k.user_id = u.id AND k.kind = 'passkey'), '[]'::jsonb) AS keys,
+                (SELECT max(s.revoked_at) FROM sessions s WHERE s.user_id = u.id AND s.revoked_reason = ANY($2::text[])) AS signed_out_at
+           FROM users u
+          WHERE EXISTS (
+                  SELECT 1 FROM role_bindings b
+                   WHERE b.organization_id IS NULL AND b.role <> ALL($1::text[])
+                     AND (b.principal_kind = 'user' AND b.principal_id = u.id
+                          OR b.principal_kind = 'team' AND EXISTS (SELECT 1 FROM team_members m WHERE m.team_id = b.principal_id AND m.user_id = u.id)))
+          ORDER BY u.created_at LIMIT 500`,
+        [NOT_STAFF, ENDED_BY_ADMIN],
+      ),
+    );
+    return rows.map((r) => ({ id: r.id, email: r.email, name: (r.display_name ?? "").slice(0, 120), active: r.active, keys: r.keys, signed_out_at: r.signed_out_at ? new Date(r.signed_out_at).toISOString() : null }));
+  }
+
+  /** The connection that covers the whole account. One made for a single client says nothing about our staff. */
+  private async ownConnection(tenantId: string): Promise<Row | undefined> {
+    return (await this.connections(tenantId)).find((c) => c.organization_id === null);
   }
 
   private connections(tenantId: string): Promise<Row[]> {
@@ -238,7 +330,7 @@ export class KivuliService {
 
   // ─── Leaked accounts ─────────────────────────────────────────────────────
 
-  private async exchange(tenantId: string, row: Row, client: EngineClient): Promise<{ created: number }> {
+  private async exchange(tenantId: string, row: Row, client: EngineClient): Promise<{ created: number; linked: string[] | null }> {
     const scope = (row.organization_id as string | null) ?? null;
     const orgs = await this.deps.db.withTenant(tenantId, async (tx) =>
       (await tx.query<{ id: string; name: string }>("SELECT id, name FROM organizations WHERE status IN ('active', 'onboarding') AND ($1::uuid IS NULL OR id = $1) ORDER BY name LIMIT 2000", [scope])).rows,
@@ -271,7 +363,8 @@ export class KivuliService {
         if (incident.status !== o.incident_status || incident.id !== o.incident_id) await reportHandoff(client, o.id, this.progress(incident));
       });
     }
-    return { created };
+    const own = scope === null && (await this.ownConnection(tenantId))?.id === row.id;
+    return { created, linked: own ? await this.inTurn(tenantId, () => this.tellStaff(tenantId, row, client)) : null };
   }
 
   private progress(i: { id: string; number: number; status: string }): KivuliReport {

@@ -171,12 +171,12 @@ export function SocActionsWidget({ summary, windowDays }: WidgetProps) {
       actions={<span className="text-sm text-fg-subtle">last {windowDays} days</span>}
       className="h-full"
     >
-      <ol className="flex items-start justify-between gap-1 px-1 pt-2">
+      <ol className="flex items-start justify-between gap-1 px-1 pt-2 max-sm:grid max-sm:grid-cols-2 max-sm:gap-y-4">
         {PIPELINE.map((step, i) => {
           const Icon = step.icon;
           return (
             <Fragment key={step.key}>
-              {i > 0 ? <li aria-hidden className="mt-[18px] h-px min-w-[16px] flex-1 bg-line-strong" /> : null}
+              {i > 0 ? <li aria-hidden className="mt-[18px] h-px min-w-[16px] flex-1 bg-line-strong max-sm:hidden" /> : null}
               <li className="flex min-w-[84px] flex-col items-center text-center">
                 <Link to={step.href} className="group flex flex-col items-center" aria-label={`${step.label}: ${formatInteger(summary.socActions[step.key])}`}>
                   <span className={clsx("inline-flex h-9 w-9 items-center justify-center rounded-full text-white ring-4 ring-surface transition-transform group-hover:scale-105", step.color)}>

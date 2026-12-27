@@ -8,8 +8,9 @@ import { buildIndicatorRecord, parseTlp, type IndicatorRecord, type IntelParseRe
 /**
  * Kivuli connector — SCIAT's own dark-web intelligence platform. Bloody always calls Kivuli
  * (`<endpoint>/bloody/sync/*`, bearer key made on Kivuli's Bloody link page); Kivuli never calls
- * back. Three exchanges: the complete list of indicators worth matching, what is known about one
- * observable, and leaked accounts an analyst handed over to become incidents.
+ * back. It collects the complete list of indicators worth matching, asks what is known about one
+ * observable, picks up leaked accounts an analyst handed over to become incidents, and tells Kivuli
+ * who works here, so one key and one account open and close both platforms.
  */
 
 export const KIVULI_SOURCE = "kivuli";
@@ -136,6 +137,28 @@ export async function pullKivuliIndicators(client: EngineClient): Promise<IntelP
 
 export async function sendOrganisations(client: EngineClient, organisations: Array<{ id: string; name: string }>): Promise<void> {
   await client.post("/bloody/sync/organisations", { json: { organisations: organisations.map((o) => ({ id: o.id, name: o.name.slice(0, 200) })) }, retry: true });
+}
+
+/** Someone who works across all organisations. Keys are the public halves of their phone keys: enough to check a sign-in, never to make one. */
+export interface KivuliColleague {
+  id: string;
+  email: string;
+  name: string;
+  active: boolean;
+  keys: Array<{ id: string; public_key: string; name: string; synced: boolean }>;
+  signed_out_at: string | null;
+}
+
+/** The whole staff list: whoever is missing loses access there. Answers with the people who have a Kivuli account. */
+export async function sendStaff(client: EngineClient, staff: { people: KivuliColleague[]; passkey_domain: string; address: string }): Promise<string[]> {
+  const res = await client.post<unknown>("/bloody/sync/staff", { json: staff, retry: true });
+  return checked(z.object({ linked: z.array(z.guid()).max(500) }), res.data, "its answer to the staff list").linked;
+}
+
+/** A one-time address that signs this person in to Kivuli. Only ask for it once they have shown it is them. */
+export async function openKivuli(client: EngineClient, personId: string): Promise<string> {
+  const res = await client.post<unknown>("/bloody/sync/open", { json: { person_id: personId } });
+  return checked(z.object({ url: z.string().url().max(2048).regex(/^https?:/) }), res.data, "its address").url;
 }
 
 export async function pullHandoffs(client: EngineClient): Promise<{ waiting: KivuliHandoff[]; unreadable: number[]; open: Array<{ id: number; incident_id: string; incident_status: string }> }> {

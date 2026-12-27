@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { recordAudit } from "../audit/audit.js";
 import { requirePermission, requirePerson } from "../auth/rbac.js";
-import { requireRecentMfa } from "../auth/step-up.js";
+import { confirmAction } from "../auth/step-up.js";
 import type { AppServices } from "../context.js";
 import { parse } from "./util.js";
 
@@ -16,7 +16,7 @@ export async function mailServerRoutes(app: FastifyInstance, s: AppServices): Pr
   app.put("/settings/email-server", { config: { audit: false } }, async (request) => {
     const auth = requirePermission(request, "settings:write", null);
     requirePerson(request);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "change the outgoing mail server");
     return s.db.withTenant(auth.tenantId, async (tx) => {
       await s.mailServer.save(tx, auth.tenantId, request.body, auth.principal.id);
       const view = await s.mailServer.view(tx, auth.tenantId);
@@ -34,7 +34,7 @@ export async function mailServerRoutes(app: FastifyInstance, s: AppServices): Pr
   app.delete("/settings/email-server", { config: { audit: false } }, async (request) => {
     const auth = requirePermission(request, "settings:write", null);
     requirePerson(request);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "remove the outgoing mail server");
     return s.db.withTenant(auth.tenantId, async (tx) => {
       if (await s.mailServer.clear(tx, auth.tenantId)) await recordAudit(tx, request, { action: "settings.email_server_removed", targetKind: "account", targetId: auth.tenantId });
       return s.mailServer.view(tx, auth.tenantId);

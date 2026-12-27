@@ -203,6 +203,7 @@ services:
       BLOODY_CORS_ORIGINS: ${BLOODY_CORS_ORIGINS:-http://localhost:8080,http://localhost:5173}
       BLOODY_COOKIE_SECURE: "false"
       BLOODY_TRUST_PROXY: "true"
+      BLOODY_PASSKEY_DOMAIN: ${BLOODY_PASSKEY_DOMAIN:-}
       # Runtime role: DML only, RLS enforced (see infra/postgres/init). The API never receives the
       # schema-owner credentials: DATABASE_URL (its "privileged" pool) is the same least-privilege
       # role, so any privileged code path fails closed under RLS.

@@ -26,6 +26,7 @@ const fakeKivuli = (async (input: string | URL | Request, init?: RequestInit) =>
   const p = url.pathname.replace("/api/bloody/sync/", "");
   const body = init?.body ? (JSON.parse(String(init.body)) as Json) : null;
   if (p === "health") return json({ ok: true, platform: "kivuli" });
+  if (p === "staff") return json({ ok: true, linked: [] });
   if (p === "organisations") return (kivuli.organisations = body.organisations), json({ ok: true });
   if (p === "indicators") return json({ complete: kivuli.complete, count: kivuli.indicators.length, items: kivuli.indicators });
   if (p === "handoffs") return json({ waiting: kivuli.waiting, open: kivuli.open });
@@ -191,11 +192,11 @@ describe("Kivuli link: schedule and questions", () => {
     const due = () => t.services.kivuli.syncDue(tenant.tenantId);
     kivuli.calls = 0;
     await due();
-    expect(kivuli.calls).toBe(2); // organisations and hand-offs
+    expect(kivuli.calls).toBe(3); // organisations, hand-offs and staff
     clock = 61 * 60_000;
     kivuli.calls = 0;
     await due();
-    expect(kivuli.calls).toBe(3);
+    expect(kivuli.calls).toBe(4);
 
     kivuli.down = true;
     await due();

@@ -9,6 +9,7 @@ import { Button } from "../../components/Button";
 import { Card } from "../../components/Card";
 import { Input } from "../../components/Form";
 import { formatDate } from "../../lib/format";
+import { OpenKivuliButton } from "../keys/OpenKivuli";
 import { inferIndicatorType } from "./indicatorType";
 
 /** Observables Kivuli keeps; the others would always come back empty. */
@@ -96,7 +97,7 @@ export function KivuliLookup() {
     setAsked({ type, value });
   };
   return (
-    <Card title="Ask Kivuli" info="Kivuli is SCIAT's dark-web platform. It answers with threat groups, malware, victims and reports connected to what you enter.">
+    <Card title="Ask Kivuli" info="Kivuli is SCIAT's dark-web platform. It answers with threat groups, malware, victims and reports connected to what you enter." actions={<OpenKivuliButton />}>
       <form onSubmit={submit} className="flex flex-wrap items-center gap-2">
         <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="IP address, domain, link or file hash" aria-label="Address, domain or file hash to look up in Kivuli" className="min-w-0 flex-1 font-mono" />
         <Button type="submit" size="sm" variant="primary" icon={Search}>

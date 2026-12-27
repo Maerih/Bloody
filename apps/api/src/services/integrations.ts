@@ -220,7 +220,7 @@ export interface SyncOutcome {
 }
 
 export interface KivuliLink {
-  sync(tenantId: string, row: Row): Promise<{ summary: UpsertSummary; message: string; report: Record<string, unknown> }>;
+  sync(tenantId: string, row: Row): Promise<{ summary: UpsertSummary; message: string; state: Record<string, unknown>; report: Record<string, unknown> }>;
 }
 
 export class IntegrationService {
@@ -363,7 +363,7 @@ export class IntegrationService {
         if (!this.kivuli) throw new HttpError(503, "kivuli_unavailable", "The Kivuli link is not running");
         const done = await this.kivuli.sync(tenantId, row);
         outcome = { kind, status: "succeeded", message: done.message, startedAt, finishedAt: nowIso(), intel: { ...done.summary, pages: 1 } };
-        await this.recordSync(tenantId, row, {}, done.report);
+        await this.recordSync(tenantId, row, done.state, done.report);
       } else {
         const organizationId = (row.organization_id as string | null) ?? null;
         let records;

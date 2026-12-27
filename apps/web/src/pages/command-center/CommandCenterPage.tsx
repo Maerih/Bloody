@@ -7,6 +7,7 @@ import { useSession } from "../../app/session";
 import { ButtonLink, IconButton } from "../../components/Button";
 import { ErrorState } from "../../components/ErrorState";
 import { Select } from "../../components/Form";
+import { KeyNudge } from "../../features/keys/SignInSecurity";
 import { PageHeader } from "../../components/PageHeader";
 import { RelativeTime } from "../../components/RelativeTime";
 import { ReportMenu } from "../../components/ReportMenu";
@@ -33,6 +34,7 @@ export default function CommandCenterPage() {
 
   return (
     <div>
+      <KeyNudge />
       <PageHeader
         title="Command Center"
         subtitle={

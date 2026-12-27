@@ -1,4 +1,5 @@
 import { ApiError as ApiErrorEnvelope, API_VERSION } from "@bloody/contracts";
+import { signRenewal } from "../features/keys/keys";
 
 /**
  * Typed fetch client for the SCIAT control plane (`/api/v1`).
@@ -10,8 +11,10 @@ import { ApiError as ApiErrorEnvelope, API_VERSION } from "@bloody/contracts";
  *   `{ error: { code, message, requestId, details } }`.
  * - 401: the registered unauthorized handler runs (the app routes to /login and clears the
  *   query cache so no tenant data survives the session).
- * - 403 `mfa_step_up_required` (a dangerous action and no authenticator check in the last few
- *   minutes): the registered step-up handler asks for a code, then the request is sent once more.
+ * - 401 `session_renew`: the session belongs to this browser, which signs to keep it going. That
+ *   happens here, unseen, and the request is sent again.
+ * - 403 `mfa_step_up_required` (a dangerous action): the registered step-up handler asks the person
+ *   for their key or a code, then the same request is sent once more.
  */
 
 export const API_BASE = `/api/${API_VERSION}`;
@@ -31,7 +34,7 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   /** Do not invoke the global unauthorized handler on 401 (login, session probe). */
   skipAuthRedirect?: boolean;
-  /** Do not ask for an authenticator code on `mfa_step_up_required` (the verification call itself). */
+  /** Do not ask for a key or code on `mfa_step_up_required` (the confirmation calls themselves). */
   skipStepUp?: boolean;
 }
 
@@ -92,10 +95,18 @@ export function setMfaSetupHandler(handler: (() => void) | null): () => void {
 }
 
 export const STEP_UP_REQUIRED = "mfa_step_up_required";
-/** Resolves true once the person has confirmed with their authenticator, false if they cancelled. */
-type StepUpHandler = () => Promise<boolean>;
+
+/** What someone is about to do and what can confirm it. */
+export interface StepUpAsk {
+  /** Finishes the sentence "You are about to …". */
+  action: string;
+  challenge: string;
+  with: Array<"passkey" | "code">;
+}
+/** How the person confirmed: a key covers this one request, a code the next few minutes. False if they cancelled. */
+export type StepUpAnswer = "key" | "code" | false;
+type StepUpHandler = (ask: StepUpAsk) => Promise<StepUpAnswer>;
 let stepUpHandler: StepUpHandler | null = null;
-let pendingStepUp: Promise<boolean> | null = null;
 
 /** Register the step-up prompt (the app mounts one dialog). Returns an unsubscribe. */
 export function setStepUpHandler(handler: StepUpHandler | null): () => void {
@@ -105,12 +116,46 @@ export function setStepUpHandler(handler: StepUpHandler | null): () => void {
   };
 }
 
-/** One prompt at a time: requests that hit step-up together all wait for the same answer. */
-function stepUp(handler: StepUpHandler): Promise<boolean> {
-  pendingStepUp ??= handler().finally(() => {
-    pendingStepUp = null;
+let stepUpQueue: Promise<unknown> = Promise.resolve();
+let lastAnswer: { at: number; answer: StepUpAnswer } = { at: 0, answer: false };
+
+/** One prompt at a time. A code or a "no" also answers the requests that were already waiting behind it. */
+function stepUp(handler: StepUpHandler, ask: StepUpAsk): Promise<boolean> {
+  const since = performance.now();
+  const turn = stepUpQueue.then(async () => {
+    if (lastAnswer.at > since && lastAnswer.answer !== "key") return lastAnswer.answer !== false;
+    const answer = await handler(ask);
+    lastAnswer = { at: performance.now(), answer };
+    return answer !== false;
   });
-  return pendingStepUp;
+  stepUpQueue = turn.catch(() => undefined);
+  return turn;
+}
+
+function stepUpAsk(details: unknown): StepUpAsk {
+  const d = (details ?? {}) as Partial<StepUpAsk>;
+  return { action: d.action ?? "make a sensitive change", challenge: d.challenge ?? "", with: d.with ?? ["code"] };
+}
+
+export const SESSION_RENEW = "session_renew";
+let renewing: Promise<boolean> | null = null;
+
+/** Keep the session going with this browser's key. Requests that notice together share one renewal. */
+function renewSession(): Promise<boolean> {
+  renewing ??= (async () => {
+    try {
+      const asked = await globalThis.fetch(buildUrl("/auth/renew"), buildInit({}));
+      if (!asked.ok) return false;
+      const { sessionId, nonce } = (await asked.json()) as { sessionId: string; nonce: string };
+      const done = await globalThis.fetch(buildUrl("/auth/renew"), buildInit({ method: "POST", body: { nonce, signature: await signRenewal(sessionId, nonce) } }));
+      return done.ok;
+    } catch {
+      return false;
+    }
+  })().finally(() => {
+    renewing = null;
+  });
+  return renewing;
 }
 
 function defaultUnauthorized(): void {
@@ -215,7 +260,7 @@ function defaultMessage(status: number): string {
   }
 }
 
-async function send(path: string, opts: RequestOptions, retried = false): Promise<Response> {
+async function send(path: string, opts: RequestOptions, tried: { renewed?: boolean; confirmed?: boolean } = {}): Promise<Response> {
   let res: Response;
   try {
     res = await globalThis.fetch(buildUrl(path, opts.query), buildInit(opts));
@@ -225,9 +270,12 @@ async function send(path: string, opts: RequestOptions, retried = false): Promis
   }
   if (!res.ok) {
     const error = await parseError(res);
+    if (error.code === SESSION_RENEW && !tried.renewed && (await renewSession())) return send(path, opts, { ...tried, renewed: true });
     if (res.status === 401 && !opts.skipAuthRedirect) (unauthorizedHandler ?? defaultUnauthorized)();
     if (error.code === MFA_SETUP_REQUIRED) mfaSetupHandler?.();
-    if (error.code === STEP_UP_REQUIRED && stepUpHandler && !opts.skipStepUp && !retried && (await stepUp(stepUpHandler))) return send(path, opts, true);
+    if (error.code === STEP_UP_REQUIRED && stepUpHandler && !opts.skipStepUp && !tried.confirmed && (await stepUp(stepUpHandler, stepUpAsk(error.details)))) {
+      return send(path, opts, { ...tried, confirmed: true });
+    }
     throw error;
   }
   return res;

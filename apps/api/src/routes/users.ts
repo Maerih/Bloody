@@ -2,17 +2,18 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { RoleKey, Uuid, type RoleBinding } from "@bloody/contracts";
 import { recordAudit } from "../audit/audit.js";
-import { canGrantRole, orgScopeFor, rejectDemoAccount, requireAuth, requirePermission } from "../auth/rbac.js";
+import { canGrantRole, orgScopeFor, rejectDemoAccount, requireAuth, requirePermission, requirePerson } from "../auth/rbac.js";
 import { loadUserBindings } from "../auth/service.js";
 import type { AuthContext } from "../auth/types.js";
 import type { AppServices } from "../context.js";
 import type { Queryable } from "../db/pool.js";
-import { HttpError, badRequest, forbidden, notFound } from "../http/errors.js";
+import { HttpError, badRequest, conflict, forbidden, notFound } from "../http/errors.js";
 import { IdParam, Limit, decodeCursor, likePattern } from "../http/params.js";
 import type { Row } from "../repo/mappers.js";
+import { INVITE_HOURS } from "../auth/keys.js";
 import { hashPassword, passwordPolicyErrors, PASSWORD_MAX_LENGTH } from "../security/passwords.js";
 import { keysetClause, orderBy, pageRows, parse } from "./util.js";
-import { requireRecentMfa } from "../auth/step-up.js";
+import { confirmAction } from "../auth/step-up.js";
 
 const Binding = z.object({ role: RoleKey, organizationId: Uuid.nullable() });
 const Email = z
@@ -62,6 +63,10 @@ export interface UserView {
   status: string;
   disabled: boolean;
   mfaEnabled: boolean;
+  hasPassword: boolean;
+  /** Signs in with something better than a password alone: a passkey, or codes from an app. */
+  twoStep: boolean;
+  keys: number;
   lastLoginAt: string | null;
   locked: boolean;
   createdAt: string;
@@ -70,9 +75,19 @@ export interface UserView {
   teams: Array<{ id: string; name: string; memberRole: string }>;
 }
 
-function toUserView(r: Row, bindings: RoleBinding[], teams: UserView["teams"], now: number): UserView {
+interface SignInView {
+  has_password: boolean;
+  has_passkey: boolean;
+  keys: number;
+}
+
+type Extra = Awaited<ReturnType<typeof bindingsAndTeams>>;
+
+function toUserView(r: Row, extra: Extra, now: number): UserView {
+  const id = String(r.id);
+  const signIn = extra.signIn.get(id);
   return {
-    id: String(r.id),
+    id,
     tenantId: String(r.tenant_id),
     organizationId: (r.organization_id as string | null) ?? null,
     email: String(r.email),
@@ -81,19 +96,23 @@ function toUserView(r: Row, bindings: RoleBinding[], teams: UserView["teams"], n
     status: String(r.status),
     disabled: r.status === "disabled",
     mfaEnabled: Boolean(r.mfa_enabled),
+    hasPassword: signIn?.has_password ?? false,
+    twoStep: Boolean(r.mfa_enabled) || (signIn?.has_passkey ?? false),
+    keys: signIn?.keys ?? 0,
     lastLoginAt: (r.last_login_at as string | null) ?? null,
     locked: typeof r.locked_until === "string" && Date.parse(r.locked_until) > now,
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
-    bindings,
-    teams,
+    bindings: extra.bindings.get(id) ?? [],
+    teams: extra.teams.get(id) ?? [],
   };
 }
 
-async function bindingsAndTeams(tx: Queryable, userIds: string[]): Promise<{ bindings: Map<string, RoleBinding[]>; teams: Map<string, UserView["teams"]> }> {
+async function bindingsAndTeams(tx: Queryable, userIds: string[]): Promise<{ bindings: Map<string, RoleBinding[]>; teams: Map<string, UserView["teams"]>; signIn: Map<string, SignInView> }> {
   const bindings = new Map<string, RoleBinding[]>();
   const teams = new Map<string, UserView["teams"]>();
-  if (userIds.length === 0) return { bindings, teams };
+  const signIn = new Map<string, SignInView>();
+  if (userIds.length === 0) return { bindings, teams, signIn };
   const b = await tx.query<{ principal_id: string; role: string; organization_id: string | null }>(
     "SELECT principal_id, role, organization_id FROM role_bindings WHERE principal_kind = 'user' AND principal_id = ANY($1::uuid[]) ORDER BY role, organization_id NULLS FIRST",
     [userIds],
@@ -114,7 +133,14 @@ async function bindingsAndTeams(tx: Queryable, userIds: string[]): Promise<{ bin
     list.push({ id: r.id, name: r.name, memberRole: r.member_role });
     teams.set(r.user_id, list);
   }
-  return { bindings, teams };
+  const w = await tx.query<SignInView & { id: string }>(
+    `SELECT u.id, EXISTS (SELECT 1 FROM user_credentials c WHERE c.user_id = u.id) AS has_password,
+            count(k.id)::int AS keys, coalesce(bool_or(k.kind = 'passkey'), false) AS has_passkey
+       FROM users u LEFT JOIN sign_in_keys k ON k.user_id = u.id WHERE u.id = ANY($1::uuid[]) GROUP BY u.id`,
+    [userIds],
+  );
+  for (const r of w.rows) signIn.set(r.id, r);
+  return { bindings, teams, signIn };
 }
 
 /** SQL predicate: users visible to an org-scoped administrator (home org or a binding in scope). */
@@ -182,7 +208,7 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
       const ids = rows.slice(0, q.limit).map((r) => String(r.id));
       const extra = await bindingsAndTeams(tx, ids);
       const now = s.now();
-      return pageRows(rows, q.limit, (r) => toUserView(r, extra.bindings.get(String(r.id)) ?? [], extra.teams.get(String(r.id)) ?? [], now));
+      return pageRows(rows, q.limit, (r) => toUserView(r, extra, now));
     });
   });
 
@@ -192,7 +218,7 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
     return s.db.withTenant(auth.tenantId, async (tx) => {
       const { row } = await loadManagedUser(tx, auth, id);
       const extra = await bindingsAndTeams(tx, [id]);
-      return toUserView(row, extra.bindings.get(id) ?? [], extra.teams.get(id) ?? [], s.now());
+      return toUserView(row, extra, s.now());
     });
   });
 
@@ -201,6 +227,7 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
     const body = parse(CreateUserBody, request.body);
     for (const b of body.roles) assertCanGrant(request, auth, b);
     requirePermission(request, "user:write", body.organizationId ?? null);
+    await confirmAction(request, s, `give ${body.email} access`);
     if (body.password) {
       const errors = passwordPolicyErrors(body.password, body.email);
       if (errors.length > 0) throw new HttpError(400, "weak_password", "The password does not meet the password policy", errors);
@@ -222,7 +249,10 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
       }
       await recordAudit(tx, request, { action: "user.created", organizationId: body.organizationId ?? null, targetKind: "user", targetId: String(user.id), details: { email: body.email, roles: body.roles, status: user.status } });
       const extra = await bindingsAndTeams(tx, [String(user.id)]);
-      return toUserView(user, extra.bindings.get(String(user.id)) ?? [], [], s.now());
+      // Without a password they get a link that opens their account once, to register a key there.
+      const by = auth.principal.kind === "user" ? auth.principal.id : null;
+      const link = hash ? null : { url: await s.keys.makeLink(tx, { id: String(user.id), tenantId: auth.tenantId }, "invite", by), hours: INVITE_HOURS };
+      return { ...toUserView(user, extra, s.now()), ...(link ? { link } : {}) };
     });
     return reply.status(201).send(created);
   });
@@ -233,7 +263,7 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
     const { id } = parse(IdParam, request.params);
     const patch = parse(PatchUserBody, request.body);
     // Disabling or re-enabling an account is a dangerous change.
-    if (patch.status !== undefined && id !== auth.principal.id) await requireRecentMfa(request, s);
+    if (patch.status !== undefined && id !== auth.principal.id) await confirmAction(request, s, `${patch.status === "disabled" ? "close" : "reopen"} someone's account`);
     return s.db.withTenant(auth.tenantId, async (tx) => {
       const { row, bindings } = await loadManagedUser(tx, auth, id);
       if (id === auth.principal.id && patch.status === "disabled") throw badRequest("You cannot disable your own account");
@@ -247,7 +277,7 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
       if (patch.displayName !== undefined) set("display_name", patch.displayName);
       if (patch.title !== undefined) set("title", patch.title);
       if (patch.status !== undefined) {
-        if (patch.status === "active" && row.status === "invited") throw badRequest("Invited users become active when a password is set");
+        if (patch.status === "active" && row.status === "invited") throw badRequest("Invited people become active when they open their registration link or a password is set");
         set("status", patch.status);
       }
       let updated = row;
@@ -258,13 +288,13 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
       if (patch.status === "disabled") await tx.query("UPDATE sessions SET revoked_at = now(), revoked_reason = 'user_disabled' WHERE user_id = $1 AND revoked_at IS NULL", [id]);
       await recordAudit(tx, request, { action: patch.status === "disabled" ? "user.disabled" : "user.updated", organizationId: (row.organization_id as string | null) ?? null, targetKind: "user", targetId: id, details: { changed: Object.keys(patch) } });
       const extra = await bindingsAndTeams(tx, [id]);
-      return toUserView(updated, extra.bindings.get(id) ?? [], extra.teams.get(id) ?? [], s.now());
+      return toUserView(updated, extra, s.now());
     });
   });
 
   // POST /users/:id/password — administrative password (re)set; activates invited users.
   app.post("/users/:id/password", { config: { audit: false } }, async (request, reply) => {
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "set someone's password");
     const auth = requireAuth(request);
     const { id } = parse(IdParam, request.params);
     const { password } = parse(z.object({ password: z.string().min(1).max(PASSWORD_MAX_LENGTH) }).strict(), request.body);
@@ -291,11 +321,52 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
     return reply.status(204).send();
   });
 
+  // POST /users/:id/link { reset } — a link that opens someone's account once, to register a key
+  // there. `reset` is for someone who lost everything: it forgets their keys, authenticator app and
+  // password first and signs them out.
+  app.post("/users/:id/link", { config: { audit: false } }, async (request, reply) => {
+    rejectDemoAccount(request);
+    const auth = requirePerson(request);
+    const { id } = parse(IdParam, request.params);
+    const { reset } = parse(z.object({ reset: z.boolean().default(false) }).strict(), request.body);
+    if (id === auth.principal.id) throw badRequest("For your own devices, use your preferences");
+    const target = await s.db.withTenant(auth.tenantId, async (tx) => {
+      const { row, bindings } = await loadManagedUser(tx, auth, id);
+      assertCanAdminister(request, row, bindings);
+      // Whoever opens the link can act with every role of this person: only give it if you could grant those roles.
+      for (const b of bindings) assertCanGrant(request, auth, b);
+      return row;
+    });
+    if (target.status === "disabled") throw conflict("This account is disabled. Enable it first.");
+    await confirmAction(request, s, `give ${String(target.email)} a link that opens their account`);
+    const url = await s.db.withTenant(auth.tenantId, async (tx) => {
+      if (reset) await s.keys.resetSignIn(tx, id);
+      const link = await s.keys.makeLink(tx, { id, tenantId: auth.tenantId }, "invite", auth.principal.id);
+      await recordAudit(tx, request, { action: "auth.link_created", organizationId: (target.organization_id as string | null) ?? null, targetKind: "user", targetId: id, details: { purpose: "invite", reset, email: target.email } });
+      return link;
+    });
+    return reply.status(201).send({ url, hours: INVITE_HOURS });
+  });
+
+  // POST /users/:id/sign-out — end every session of someone.
+  app.post("/users/:id/sign-out", { config: { audit: false } }, async (request) => {
+    rejectDemoAccount(request);
+    const auth = requireAuth(request);
+    const { id } = parse(IdParam, request.params);
+    return s.db.withTenant(auth.tenantId, async (tx) => {
+      const { row, bindings } = await loadManagedUser(tx, auth, id);
+      assertCanAdminister(request, row, bindings);
+      const res = await tx.query("UPDATE sessions SET revoked_at = now(), revoked_reason = 'signed_out_by_admin' WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()", [id]);
+      await recordAudit(tx, request, { action: "user.signed_out", organizationId: (row.organization_id as string | null) ?? null, targetKind: "user", targetId: id, details: { count: res.rowCount ?? 0 } });
+      return { ended: res.rowCount ?? 0 };
+    });
+  });
+
   // DELETE /users/:id/mfa — reset someone's MFA (lost or replaced phone). They sign in with their
   // password and set up a new authenticator; every open session of theirs is signed out.
   app.delete("/users/:id/mfa", { config: { audit: false } }, async (request, reply) => {
     rejectDemoAccount(request);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "turn off someone's authenticator app");
     const auth = requireAuth(request);
     const { id } = parse(IdParam, request.params);
     if (id === auth.principal.id) throw badRequest("Manage your own MFA in your profile (it asks for a code from your authenticator)");
@@ -313,7 +384,7 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
 
   // POST /users/:id/roles { role, organizationId } — grant (only roles the caller could hold itself).
   app.post("/users/:id/roles", { config: { audit: false } }, async (request, reply) => {
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "give someone a role");
     const auth = requireAuth(request);
     const { id } = parse(IdParam, request.params);
     const binding = parse(Binding.strict(), request.body);
@@ -329,14 +400,14 @@ export async function userRoutes(app: FastifyInstance, s: AppServices): Promise<
       await recordAudit(tx, request, { action: "user.role_granted", organizationId: binding.organizationId, targetKind: "user", targetId: id, details: binding });
       const extra = await bindingsAndTeams(tx, [id]);
       const { rows } = await tx.query<Row>("SELECT * FROM users WHERE id = $1", [id]);
-      return toUserView(rows[0]!, extra.bindings.get(id) ?? [], extra.teams.get(id) ?? [], s.now());
+      return toUserView(rows[0]!, extra, s.now());
     });
     return reply.status(201).send(view);
   });
 
   // DELETE /users/:id/roles?role=&organizationId= — revoke one binding.
   app.delete("/users/:id/roles", { config: { audit: false } }, async (request, reply) => {
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, "take a role away from someone");
     const auth = requireAuth(request);
     const { id } = parse(IdParam, request.params);
     const q = parse(z.object({ role: RoleKey, organizationId: Uuid.optional() }), request.query);

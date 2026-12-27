@@ -93,6 +93,7 @@ import type {
   UpdateVulnerabilityInput,
   UpsertDetectionInput,
   UpsertPlaybookInput,
+  AccessLink,
   UserSummary,
   VulnerabilityFilters,
   VulnerabilityView,
@@ -764,8 +765,9 @@ export function useTeams(options: { enabled?: boolean } = {}) {
 
 export function useCreateUser() {
   const qc = useQueryClient();
-  return useMutation<UserSummary, ApiError, CreateUserInput>({
-    mutationFn: (input) => api.post<UserSummary>("/users", input),
+  // Without a password in `input`, the answer carries the link the new person registers with.
+  return useMutation<UserSummary & { link?: AccessLink }, ApiError, CreateUserInput>({
+    mutationFn: (input) => api.post("/users", input),
     onSuccess: () => void qc.invalidateQueries({ queryKey: moduleKeys.users }),
   });
 }

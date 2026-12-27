@@ -3,6 +3,9 @@ import { api, ApiError, buildUrl, filenameFromDisposition, readCookie, setStepUp
 import { normalizeSearchResponse } from "./hooks";
 import { mockApi } from "../test/utils";
 
+// The test environment has no IndexedDB to keep a real key in.
+vi.mock("../features/keys/keys", async (original) => ({ ...(await original<object>()), signRenewal: async () => "signed" }));
+
 afterEach(() => {
   document.cookie = "bloody_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
   setUnauthorizedHandler(null);
@@ -58,7 +61,7 @@ describe("api client", () => {
     expect(err.isNetworkError).toBe(true);
   });
 
-  it("asks for an authenticator code once on step-up, then re-sends the request", async () => {
+  it("asks once on step-up, then re-sends the request", async () => {
     const stepUp = { status: 403, body: { error: { code: "mfa_step_up_required", message: "Confirm it is you" } } };
     const responses = [stepUp, { status: 201, body: { id: "k1" } }, stepUp, stepUp];
     const fetch = vi.fn(async () => {
@@ -66,7 +69,7 @@ describe("api client", () => {
       return new Response(JSON.stringify(r.body), { status: r.status, headers: { "content-type": "application/json" } });
     });
     vi.stubGlobal("fetch", fetch);
-    const handler = vi.fn().mockResolvedValue(true);
+    const handler = vi.fn().mockResolvedValue("code");
     setStepUpHandler(handler);
     await expect(api.post("/api-keys", { name: "k" })).resolves.toEqual({ id: "k1" });
     expect(handler).toHaveBeenCalledTimes(1);
@@ -76,6 +79,69 @@ describe("api client", () => {
     expect(err.code).toBe("mfa_step_up_required");
     expect(handler).toHaveBeenCalledTimes(2);
     expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("tells the person which action it is, and answers waiting requests with one code but not with one key", async () => {
+    const refused = (action: string) => ({ error: { code: "mfa_step_up_required", message: "Confirm", details: { action, challenge: "c", with: ["passkey", "code"] } } });
+    const confirmed = new Set<string>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const ok = confirmed.has(url) || confirmed.has("all");
+        return new Response(JSON.stringify(ok ? { ok: true } : refused(url)), { status: ok ? 200 : 403, headers: { "content-type": "application/json" } });
+      }),
+    );
+    const asked: string[] = [];
+    const answerWith = (how: "key" | "code") =>
+      setStepUpHandler(async (ask) => {
+        asked.push(ask.action);
+        confirmed.add(how === "code" ? "all" : ask.action);
+        return how;
+      });
+    answerWith("key");
+    await Promise.all([api.post("/a"), api.post("/b")]);
+    expect(asked).toEqual(["/api/v1/a", "/api/v1/b"]);
+    asked.length = 0;
+    confirmed.clear();
+    answerWith("code");
+    await Promise.all([api.post("/a"), api.post("/b")]);
+    expect(asked).toEqual(["/api/v1/a"]);
+  });
+
+  it("renews a session unseen, once for every request that notices", async () => {
+    let fresh = false;
+    let renewals = 0;
+    const redirect = vi.fn();
+    setUnauthorizedHandler(redirect);
+    const respond = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (url.endsWith("/auth/renew") && init.method === "POST") {
+          renewals++;
+          fresh = true;
+          return respond(200, {});
+        }
+        if (url.endsWith("/auth/renew")) return respond(200, { sessionId: "s", nonce: "n" });
+        return fresh ? respond(200, { ok: true }) : respond(401, { error: { code: "session_renew", message: "Renew" } });
+      }),
+    );
+    await expect(Promise.all([api.get("/a"), api.get("/b"), api.post("/c")])).resolves.toEqual([{ ok: true }, { ok: true }, { ok: true }]);
+    expect(renewals).toBe(1);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it("goes to sign-in when this browser cannot renew the session", async () => {
+    const redirect = vi.fn();
+    setUnauthorizedHandler(redirect);
+    const { calls } = mockApi({
+      "/a": { status: 401, body: { error: { code: "session_renew", message: "Renew" } } },
+      "/auth/renew": { sessionId: "s", nonce: "n" },
+      "POST /auth/renew": { status: 400, body: { error: { code: "key_problem", message: "no" } } },
+    });
+    await expect(api.get("/a")).rejects.toMatchObject({ code: "session_renew" });
+    expect(redirect).toHaveBeenCalledTimes(1);
+    expect(calls.filter((c) => c.path === "/a")).toHaveLength(1);
   });
 
   it("surfaces the step-up error when the person cancels", async () => {

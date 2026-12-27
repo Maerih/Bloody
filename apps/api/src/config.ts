@@ -59,6 +59,12 @@ const RawEnv = z.object({
   COOKIE_SECURE: bool.optional(),
   TRUST_PROXY: bool.default(false),
 
+  /**
+   * Domain that passkeys belong to: PUBLIC_URL's host unless set. Use the parent domain
+   * (example.com) when Kivuli runs next to it, so one key opens both. Changing it later voids
+   * every passkey already registered.
+   */
+  PASSKEY_DOMAIN: z.string().trim().toLowerCase().max(253).optional(),
   LOGIN_MAX_FAILURES: z.coerce.number().int().min(1).max(100).default(5),
   LOGIN_LOCKOUT_MINUTES: z.coerce.number().int().min(1).max(24 * 60).default(15),
   LOGIN_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(1).max(10_000).default(20),
@@ -214,6 +220,7 @@ export interface AppConfig {
     loginMaxFailures: number;
     loginLockoutMinutes: number;
     loginRateLimitPerMinute: number;
+    passkeyDomain: string | null;
   };
   encryption: { activeVersion: number; keys: Map<number, Buffer> };
   http: {
@@ -276,6 +283,7 @@ function withAliases(env: NodeJS.ProcessEnv): Record<string, string | undefined>
     "PUBLIC_URL",
     "COOKIE_SECURE",
     "TRUST_PROXY",
+    "PASSKEY_DOMAIN",
     "METRICS_TOKEN",
     "SCHEDULER_ENABLED",
     "SCHEDULER_INTERVAL_SECONDS",
@@ -355,6 +363,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const corsOrigins = e.CORS_ORIGINS ?? (production ? [new URL(publicUrl).origin] : ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8080"]);
   if (corsOrigins.includes("*")) throw new ConfigError("CORS_ORIGINS must be an explicit allow-list ('*' is not permitted with credentials)");
 
+  const passkeyDomain = e.PASSKEY_DOMAIN || null;
+  const publicHost = new URL(publicUrl).hostname.toLowerCase();
+  if (passkeyDomain && publicHost !== passkeyDomain && !publicHost.endsWith(`.${passkeyDomain}`)) {
+    throw new ConfigError(`PASSKEY_DOMAIN must be the host of PUBLIC_URL (${publicHost}) or a parent domain of it`);
+  }
+
   const appUrl = e.DATABASE_APP_URL ?? deriveAppUrl(e.DATABASE_URL, e.BLOODY_APP_DB_PASSWORD);
   if (production && e.DATABASE_APP_URL === undefined) warnings.push("DATABASE_APP_URL not set — derived from DATABASE_URL with role bloody_app");
 
@@ -407,6 +421,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       loginMaxFailures: e.LOGIN_MAX_FAILURES,
       loginLockoutMinutes: e.LOGIN_LOCKOUT_MINUTES,
       loginRateLimitPerMinute: e.LOGIN_RATE_LIMIT_PER_MINUTE,
+      passkeyDomain,
     },
     encryption: { activeVersion: e.ENCRYPTION_KEY_VERSION, keys },
     http: {

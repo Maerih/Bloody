@@ -23,6 +23,8 @@ data:
   BLOODY_COOKIE_SECURE: "true"
   # TLS terminates at the ingress controller; trust its X-Forwarded-* headers only.
   BLOODY_TRUST_PROXY: "true"
+  # Domain that phone keys belong to. Decide before anyone registers one; empty means PUBLIC_URL's host.
+  BLOODY_PASSKEY_DOMAIN: ""
   DATABASE_POOL_MAX: "20"
   DATABASE_STATEMENT_TIMEOUT_MS: "30000"
   # In-process analytics pipeline (graph → detection → correlation → risk) on every API replica.

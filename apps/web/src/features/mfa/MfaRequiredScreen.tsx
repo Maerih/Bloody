@@ -1,38 +1,58 @@
-import { LogOut, ShieldCheck } from "lucide-react";
+import { LogOut } from "lucide-react";
+import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLogout } from "../../api/hooks";
 import type { MeResponse } from "../../api/types";
-import { Button, LogoMark } from "../../components";
+import { Button } from "../../components";
+import { rememberWay } from "../keys/api";
+import { KeySetup } from "../keys/KeySetup";
+import { Heading, LINK, SignInFrame } from "../keys/parts";
 import { MfaSetup } from "./MfaSetup";
 
 /**
- * Shown instead of the console when the account requires MFA and this person has not set it up.
- * The API answers nothing else for them until they do.
+ * Shown instead of the console to someone who came through a registration link and has no key yet, or
+ * whose account no longer accepts a password alone. The API answers nothing else until they are done.
  */
 export function MfaRequiredScreen({ me, onDone }: { me: MeResponse; onDone: () => void }) {
   const logout = useLogout();
   const navigate = useNavigate();
-  return (
-    <div className="flex min-h-screen items-center justify-center bg-canvas p-4">
-      <main className="w-full max-w-2xl rounded-lg border border-line bg-surface p-6 shadow-card">
-        <div className="mb-4 flex items-center gap-3">
-          <LogoMark size={32} />
-          <div>
-            <h1 className="flex items-center gap-2 text-lg font-semibold text-heading">
-              <ShieldCheck size={18} aria-hidden className="text-primary" /> Set up multi-factor authentication
-            </h1>
-            <p className="text-sm text-fg-muted">
-              {me.account.name} requires an authenticator app for every sign-in. Set it up now to continue{me.user?.email ? ` as ${me.user.email}` : ""}.
-            </p>
-          </div>
-        </div>
-        <MfaSetup onDone={onDone} />
-        <div className="mt-6 border-t border-line pt-3">
-          <Button variant="ghost" size="sm" icon={LogOut} loading={logout.isPending} onClick={() => logout.mutate(undefined, { onSettled: () => navigate("/login", { replace: true }) })}>
-            Sign out
-          </Button>
-        </div>
-      </main>
+  const [app, setApp] = useState(false);
+  const signOut = (
+    <div className="border-t border-line pt-3">
+      <Button variant="ghost" size="sm" icon={LogOut} loading={logout.isPending} onClick={() => logout.mutate(undefined, { onSettled: () => navigate("/login", { replace: true }) })}>
+        Sign out
+      </Button>
     </div>
+  );
+  return (
+    <SignInFrame keyId={me.user?.id}>
+      <div className="space-y-6">
+        {me.user?.registering ? null : <p className="rounded border border-line bg-primary-soft px-3 py-2 text-sm text-fg">{me.account.name} no longer accepts a password alone. Make your key to continue.</p>}
+        {app ? (
+          <>
+            <Heading title="Connect your phone">You keep your password. From now on it also needs a code from an app on your phone.</Heading>
+            <MfaSetup narrow onDone={onDone} onCancel={() => setApp(false)} />
+          </>
+        ) : (
+          <KeySetup
+            me={me}
+            otherwise={
+              <>
+                {me.user?.hasPassword ? (
+                  <button type="button" className={`block ${LINK}`} onClick={() => setApp(true)}>
+                    Keep my password and add an authenticator app
+                  </button>
+                ) : null}
+                {signOut}
+              </>
+            }
+            onDone={(way) => {
+              rememberWay(way);
+              onDone();
+            }}
+          />
+        )}
+      </div>
+    </SignInFrame>
   );
 }

@@ -2,28 +2,30 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { principalOrgScope } from "@bloody/contracts";
 import { recordAudit } from "../audit/audit.js";
+import { browserKeyOf } from "../auth/keys.js";
 import { safeReturnTo } from "../auth/oidc.js";
 import { rejectDemoAccount, requireAuth, requirePermission } from "../auth/rbac.js";
-import { requireRecentMfa } from "../auth/step-up.js";
+import { confirmAction } from "../auth/step-up.js";
 import { CSRF_COOKIE, CSRF_HEADER, OIDC_STATE_COOKIE, SESSION_COOKIE } from "../auth/types.js";
 import type { AppServices } from "../context.js";
 import { HttpError, badRequest, forbidden, notFound, unauthorized } from "../http/errors.js";
 import { IdParam } from "../http/params.js";
 import { toAccount, toOrganization, type Row } from "../repo/mappers.js";
+import { browserName } from "../security/keys.js";
 import { hashPassword, passwordPolicyErrors, verifyPassword, PASSWORD_MAX_LENGTH } from "../security/passwords.js";
 import { computeEntitlements } from "../services/entitlements.js";
+import { BrowserKey, Code, ownSession, signedIn } from "./keys.js";
 import { clearSessionCookies, clientInfo, parse, setSessionCookies } from "./util.js";
 
 const LoginBody = z.object({
   email: z.string().trim().min(3).max(320),
   password: z.string().min(1).max(PASSWORD_MAX_LENGTH),
-  totp: z
-    .string()
-    .trim()
-    .regex(/^\d{6}$/, "must be a 6-digit code")
-    .optional(),
+  /** Six digits from the authenticator app, or a recovery code. */
+  totp: Code.optional(),
+  /** Ties the session to this browser (see POST /auth/renew). */
+  browserKey: BrowserKey,
 });
-const CodeBody = z.object({ code: z.string().trim().regex(/^\d{6}$/, "must be a 6-digit code") });
+const CodeBody = z.object({ code: Code });
 const PasswordChangeBody = z.object({ currentPassword: z.string().min(1).max(PASSWORD_MAX_LENGTH), newPassword: z.string().min(1).max(PASSWORD_MAX_LENGTH) });
 const OidcStartQuery = z.object({ returnTo: z.string().max(2000).optional() });
 const OidcCallbackQuery = z.object({
@@ -51,17 +53,9 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
   // POST /auth/login → { token, expiresAt, principal, csrfToken } | { mfaRequired: true }
   app.post("/auth/login", { config: { public: true, audit: false, rateLimit: loginLimit } }, async (request, reply) => {
     const body = parse(LoginBody, request.body);
-    const result = await s.auth.login({ email: body.email, password: body.password, totp: body.totp }, clientInfo(request));
+    const result = await s.auth.login({ email: body.email, password: body.password, totp: body.totp, browserKey: browserKeyOf(body.browserKey) }, clientInfo(request));
     if (result.kind === "mfa_required") return { mfaRequired: true };
-    const csrfToken = setSessionCookies(s, reply, result.session);
-    return {
-      token: result.accessToken,
-      tokenType: "Bearer",
-      expiresAt: result.accessTokenExpiresAt,
-      sessionExpiresAt: result.session.expiresAt,
-      principal: result.principal,
-      csrfToken,
-    };
+    return signedIn(s, reply, result);
   });
 
   // POST /auth/refresh — rotate the session secret (cookie) and mint a new access token.
@@ -80,6 +74,13 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
 
   // POST /auth/logout — revoke the current session (if any) and clear cookies. Always 204.
   app.post("/auth/logout", { config: { public: true, audit: false } }, async (request, reply) => {
+    const cookie = request.cookies[SESSION_COOKIE];
+    const csrf = request.headers[CSRF_HEADER];
+    // A session that is due for renewal can still be ended: signing out must never fail for that.
+    if (!request.auth && cookie) {
+      const stale = await s.auth.authenticateSessionCookie(cookie, { allowStale: true });
+      if (stale?.sessionId && s.auth.verifyCsrf(stale.sessionId, request.cookies[CSRF_COOKIE], typeof csrf === "string" ? csrf : undefined)) request.auth = stale;
+    }
     const auth = request.auth;
     if (auth?.sessionId) {
       await s.db.withTenant(auth.tenantId, async (tx) => {
@@ -107,7 +108,15 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
       let user: Record<string, unknown> | null = null;
       let session: Record<string, unknown> | null = null;
       if (auth.principal.kind === "user") {
-        const u = await tx.query<Row>("SELECT id, email, display_name, title, organization_id, mfa_enabled, last_login_at FROM users WHERE id = $1", [auth.principal.id]);
+        const u = await tx.query<Row>(
+          `SELECT u.id, u.email, u.display_name, u.title, u.organization_id, u.mfa_enabled, u.last_login_at,
+                  EXISTS (SELECT 1 FROM user_credentials c WHERE c.user_id = u.id) AS has_password,
+                  (SELECT count(*)::int FROM sign_in_keys k WHERE k.user_id = u.id) AS keys,
+                  EXISTS (SELECT 1 FROM sign_in_keys k WHERE k.user_id = u.id AND k.kind = 'passkey') AS has_passkey,
+                  EXISTS (SELECT 1 FROM integrations i WHERE i.kind = 'kivuli' AND i.enabled AND i.organization_id IS NULL AND i.sync_state->'staff' ? u.id::text) AS kivuli
+             FROM users u WHERE u.id = $1`,
+          [auth.principal.id],
+        );
         const r = u.rows[0];
         if (r) {
           user = {
@@ -117,7 +126,12 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
             title: r.title,
             organizationId: r.organization_id,
             mfaEnabled: r.mfa_enabled,
+            hasPasskey: r.has_passkey,
+            hasPassword: r.has_password,
+            keys: r.keys,
             mfaSetupRequired: auth.mfaSetupRequired === true,
+            registering: auth.registering === true,
+            kivuli: r.kivuli,
             lastLoginAt: r.last_login_at,
           };
         }
@@ -148,6 +162,18 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     });
   });
 
+  // POST /auth/kivuli → { url } — carry on in Kivuli as the same person. One touch of the key: a
+  // stolen session here must not open the other platform too.
+  app.post("/auth/kivuli", { config: { audit: false, rateLimit: loginLimit } }, async (request) => {
+    const auth = ownSession(request);
+    await confirmAction(request, s, "open Kivuli");
+    const me = await s.db.withTenant(auth.tenantId, (tx) => s.auth.activeUser(tx, auth.principal.id));
+    if (!me?.mfa_enabled && !me?.has_passkey) throw new HttpError(409, "mfa_setup_first", "Get a key for your own sign-in first, under Preferences. Kivuli does not open with a password alone.");
+    const url = await s.kivuli.open(auth.tenantId, auth.principal.id);
+    await s.db.withTenant(auth.tenantId, (tx) => recordAudit(tx, request, { action: "auth.kivuli_opened", targetKind: "user", targetId: auth.principal.id }));
+    return { url };
+  });
+
   // ─── Sessions ────────────────────────────────────────────────────────────
 
   app.get("/auth/sessions", async (request) => {
@@ -155,8 +181,9 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     if (auth.principal.kind !== "user") throw forbidden("Only user principals have sessions");
     const { rows } = await s.db.withTenant(auth.tenantId, (tx) =>
       tx.query<Row>(
-        `SELECT id, auth_method, mfa_verified, ip, user_agent, created_at, last_seen_at, expires_at, idle_expires_at FROM sessions
-         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() AND idle_expires_at > now() ORDER BY last_seen_at DESC LIMIT 100`,
+        `SELECT s.id, s.auth_method, s.mfa_verified, s.ip, s.user_agent, s.created_at, s.last_seen_at, s.expires_at, k.name AS key_name
+           FROM sessions s LEFT JOIN sign_in_keys k ON k.id = s.key_id
+          WHERE s.user_id = $1 AND s.revoked_at IS NULL AND s.expires_at > now() AND s.idle_expires_at > now() ORDER BY s.last_seen_at DESC LIMIT 100`,
         [auth.principal.id],
       ),
     );
@@ -168,6 +195,8 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
         mfaVerified: r.mfa_verified,
         ip: r.ip,
         userAgent: r.user_agent,
+        browser: browserName(r.user_agent as string | null),
+        key: r.key_name,
         createdAt: r.created_at,
         lastSeenAt: r.last_seen_at,
         expiresAt: r.expires_at,
@@ -187,6 +216,16 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     });
     if (id === auth.sessionId) clearSessionCookies(s, reply);
     return reply.status(204).send();
+  });
+
+  // POST /auth/sessions/end-others — sign out everywhere except here.
+  app.post("/auth/sessions/end-others", { config: { audit: false } }, async (request) => {
+    const auth = ownSession(request);
+    return s.db.withTenant(auth.tenantId, async (tx) => {
+      const res = await tx.query("UPDATE sessions SET revoked_at = now(), revoked_reason = 'user_revoked' WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL AND expires_at > now()", [auth.principal.id, auth.sessionId]);
+      await recordAudit(tx, request, { action: "auth.sessions_revoked", targetKind: "user", targetId: auth.principal.id, details: { count: res.rowCount ?? 0 } });
+      return { ended: res.rowCount ?? 0 };
+    });
   });
 
   // POST /auth/password — change own password (revokes every other session).
@@ -218,6 +257,8 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     rejectDemoAccount(request);
     const auth = requireAuth(request);
     if (auth.principal.kind !== "user") throw forbidden("Only user principals can enroll MFA");
+    // Its codes confirm dangerous actions, so a stolen session must not be able to add one.
+    if (!auth.registering) await confirmAction(request, s, "add an authenticator app to your account");
     return s.db.withTenant(auth.tenantId, async (tx) => {
       const out = await s.auth.beginTotpEnrollment(tx, auth);
       await recordAudit(tx, request, { action: "auth.mfa_enrollment_started", targetKind: "user", targetId: auth.principal.id });
@@ -229,12 +270,26 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     rejectDemoAccount(request);
     const auth = requireAuth(request);
     const { code } = parse(CodeBody, request.body);
-    await s.db.withTenant(auth.tenantId, async (tx) => {
-      await s.auth.confirmTotpEnrollment(tx, auth, code);
+    const recoveryCodes = await s.db.withTenant(auth.tenantId, async (tx) => {
+      const codes = await s.auth.confirmTotpEnrollment(tx, auth, code);
       if (auth.sessionId) await tx.query("UPDATE sessions SET mfa_verified = true, mfa_verified_at = now() WHERE id = $1", [auth.sessionId]);
       await recordAudit(tx, request, { action: "auth.mfa_enabled", targetKind: "user", targetId: auth.principal.id });
+      return codes;
     });
-    return { mfaEnabled: true };
+    return { mfaEnabled: true, recoveryCodes };
+  });
+
+  // POST /auth/mfa/recovery-codes — new recovery codes; the old ones stop working.
+  app.post("/auth/mfa/recovery-codes", { config: { audit: false, rateLimit: loginLimit } }, async (request) => {
+    const auth = ownSession(request);
+    await confirmAction(request, s, "replace your recovery codes");
+    return s.db.withTenant(auth.tenantId, async (tx) => {
+      const user = await s.auth.activeUser(tx, auth.principal.id);
+      if (!user?.mfa_enabled) throw new HttpError(409, "mfa_not_enabled", "Set up your authenticator app first");
+      const recoveryCodes = await s.auth.newRecoveryCodes(tx, auth.principal.id);
+      await recordAudit(tx, request, { action: "auth.recovery_codes_replaced", targetKind: "user", targetId: auth.principal.id });
+      return { recoveryCodes };
+    });
   });
 
   app.post("/auth/mfa/totp/disable", { config: { audit: false, rateLimit: loginLimit } }, async (request) => {
@@ -243,8 +298,10 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     const { code } = parse(CodeBody, request.body);
     await s.db.withTenant(auth.tenantId, async (tx) => {
       const account = (await tx.query<Row>("SELECT settings FROM accounts WHERE id = $1", [auth.tenantId])).rows[0];
-      if (account && requireMfaSetting(account)) {
-        throw new HttpError(409, "mfa_required_by_policy", "Your account requires multi-factor authentication, so it cannot be turned off. Ask an administrator to reset it if you need to move to a new phone.");
+      const keys = (await tx.query<{ kind: string }>("SELECT kind FROM sign_in_keys WHERE user_id = $1", [auth.principal.id])).rows;
+      if (keys.some((k) => k.kind !== "passkey")) throw new HttpError(409, "mfa_needed_by_key", "A key kept in a browser or on paper needs these codes. Remove those keys first.");
+      if (account && requireMfaSetting(account) && keys.length === 0) {
+        throw new HttpError(409, "mfa_required_by_policy", "Your account requires two-step sign-in, so it cannot be turned off. Ask an administrator to reset it if you need to move to a new phone.");
       }
       await s.auth.disableTotp(tx, auth, code);
       await recordAudit(tx, request, { action: "auth.mfa_disabled", targetKind: "user", targetId: auth.principal.id });
@@ -258,7 +315,11 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     return s.db.withTenant(auth.tenantId, async (tx) => {
       const account = (await tx.query<Row>("SELECT settings FROM accounts WHERE id = $1", [auth.tenantId])).rows[0];
       const counts = (
-        await tx.query<Row>("SELECT count(*) FILTER (WHERE mfa_enabled)::int AS enrolled, count(*) FILTER (WHERE NOT mfa_enabled)::int AS missing FROM users WHERE status = 'active' AND email NOT LIKE '%.demo.invalid'")
+        await tx.query<Row>(
+          `SELECT count(*) FILTER (WHERE safe)::int AS enrolled, count(*) FILTER (WHERE NOT safe)::int AS missing
+             FROM (SELECT u.mfa_enabled OR EXISTS (SELECT 1 FROM sign_in_keys k WHERE k.user_id = u.id AND k.kind = 'passkey') AS safe
+                     FROM users u WHERE u.status = 'active' AND u.email NOT LIKE '%.demo.invalid') people`,
+        )
       ).rows[0];
       return { requireMfa: account ? requireMfaSetting(account) : false, usersWithMfa: Number(counts?.enrolled ?? 0), usersWithoutMfa: Number(counts?.missing ?? 0) };
     });
@@ -268,12 +329,12 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     rejectDemoAccount(request);
     const auth = requirePermission(request, "settings:write", null);
     const { requireMfa } = parse(z.object({ requireMfa: z.boolean() }).strict(), request.body);
-    await requireRecentMfa(request, s);
+    await confirmAction(request, s, `${requireMfa ? "require" : "stop requiring"} two-step sign-in for everyone`);
     return s.db.withTenant(auth.tenantId, async (tx) => {
       if (requireMfa && auth.principal.kind === "user") {
-        const me = (await tx.query<Row>("SELECT mfa_enabled FROM users WHERE id = $1", [auth.principal.id])).rows[0];
+        const me = await s.auth.activeUser(tx, auth.principal.id);
         // Otherwise the administrator would lock themselves out of the console on the next request.
-        if (!me?.mfa_enabled) throw new HttpError(409, "mfa_setup_first", "Set up MFA for your own sign-in first, then require it for everyone.");
+        if (!me?.mfa_enabled && !me?.has_passkey) throw new HttpError(409, "mfa_setup_first", "Get a key for your own sign-in first, then require it for everyone.");
       }
       await tx.query("UPDATE accounts SET settings = settings || jsonb_build_object('requireMfa', $2::boolean) WHERE id = $1", [auth.tenantId, requireMfa]);
       await recordAudit(tx, request, { action: "auth.mfa_policy_changed", targetKind: "account", targetId: auth.tenantId, details: { requireMfa } });
@@ -287,7 +348,7 @@ export async function authRoutes(app: FastifyInstance, s: AppServices): Promise<
     if (!auth.sessionId) throw badRequest("Step-up verification needs a user session");
     const { code } = parse(CodeBody, request.body);
     const ok = await s.db.withTenant(auth.tenantId, async (tx) => {
-      const valid = await s.auth.consumeTotp(tx, auth.tenantId, auth.principal.id, code);
+      const valid = await s.auth.consumeCode(tx, auth.tenantId, auth.principal.id, code);
       if (valid) await tx.query("UPDATE sessions SET mfa_verified = true, mfa_verified_at = now() WHERE id = $1", [auth.sessionId]);
       await recordAudit(tx, request, { action: "auth.mfa_step_up", targetKind: "session", targetId: auth.sessionId, outcome: valid ? "success" : "failure" });
       return valid;
