@@ -349,6 +349,15 @@ export async function intelRoutes(app: FastifyInstance, s: AppServices): Promise
     return s.kivuli.context(auth.tenantId, q.type, q.value);
   });
 
+  /** How one of our clients looks from outside. Names their contact and leaks, so again for SCIAT's own analysts. */
+  app.get("/intel/kivuli/organizations/:id", { config: cti }, async (request) => {
+    const auth = requireAuth(request);
+    const { id } = parse(IdParam, request.params);
+    if (orgScopeFor(auth, "intel:read") !== "all") throw forbidden("Kivuli's answers are for SCIAT analysts");
+    await s.db.withTenant(auth.tenantId, (tx) => loadOne(tx, "organizations", id, "Organization"));
+    return s.kivuli.client(auth.tenantId, id);
+  });
+
   app.get("/intel/sources", { config: cti }, async (request) => {
     const auth = requireAuth(request);
     const orgs = resolveOrgFilter(request, "intel:read", undefined);

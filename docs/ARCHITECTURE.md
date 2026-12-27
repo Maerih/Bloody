@@ -139,6 +139,15 @@ tick and at once after a change, with the public halves of their passkeys. Closi
 closes them there. Nothing about sign-in comes back except who has access. *Open Kivuli* asks
 for a fresh confirmation, then for a one-time address that is good for a minute.
 
+**One client list with Kivuli.** Kivuli holds it. Every tick Bloody sends its organizations with
+their device and open-incident counts, and the answer names clients to take on. Each becomes an
+organization with status `onboarding`, once: `external_ref` is `<connection id>:<client number>`,
+because the same number in another Kivuli is another client. A full plan or an organization closed
+here is refused with the reason. Only the tenant-wide connection may add organizations, and Kivuli
+can never close one. Its outside view of each shared client is kept in the connection's
+`sync_state.clients` and served by `GET /intel/kivuli/organizations/:id` to tenant-wide
+`intel:read` only.
+
 ## 8. UI
 
 Inspired by the supplied Command Center screenshots: dark slate top bar (account/org selector,

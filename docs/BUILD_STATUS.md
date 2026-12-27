@@ -72,9 +72,11 @@ Known follow-ups from the infra report:
   authenticator app, or a spare on paper. New people get a one-time link. Risky actions ask for the key again.
   Nothing to buy, no added dependency.
 - **One staff list:** Bloody holds it; Kivuli follows it. *Open Kivuli* in the main menu.
+- **One client list:** Kivuli holds it. A client added there gets an organization here, and an organization
+  shows how the client looks from outside.
 - The top bar and the Command Center fit a phone's screen.
 
-Next: one client list for both, then Kivuli's agent across both, then connected devices.
+Next: Kivuli's agent across both, then connected devices.
 
 ## How to resume
 

@@ -277,7 +277,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     log,
     now,
   });
-  const kivuli = new KivuliService({ db, integrations, intel, responses, risk, events: domainEvents, publicUrl: config.http.publicUrl, passkeyDomain: keys.domain, log, now });
+  const kivuli = new KivuliService({ db, integrations, intel, responses, risk, quota, events: domainEvents, publicUrl: config.http.publicUrl, passkeyDomain: keys.domain, log, now });
   integrations.attachKivuli(kivuli);
   const appControl = new AppControlService(now);
   const m365 = new M365Service({ db, secrets: secretStore, fetch: fetchImpl, dns: deps.dns ?? systemDnsResolver(), now });

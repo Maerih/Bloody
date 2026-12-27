@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { HttpError } from "../http/errors.js";
 import { api, createTenant, createTestApp, createUser, dnsEvent, login, minutesAgo, type Json, type TestApp, type TestTenant } from "../test/harness.js";
 
 const KEY = "kv_link-key-that-must-not-leak";
@@ -13,6 +14,10 @@ const kivuli = {
   indicators: [] as Json[],
   complete: true,
   organisations: [] as Json[],
+  /** Clients to make an organisation for, until Bloody lists or refuses them. */
+  create: [] as Json[],
+  refused: [] as Json[],
+  clients: [] as Json[],
   waiting: [] as Json[],
   open: [] as Json[],
   reports: [] as Array<{ id: number; body: Json }>,
@@ -27,7 +32,13 @@ const fakeKivuli = (async (input: string | URL | Request, init?: RequestInit) =>
   const body = init?.body ? (JSON.parse(String(init.body)) as Json) : null;
   if (p === "health") return json({ ok: true, platform: "kivuli" });
   if (p === "staff") return json({ ok: true, linked: [] });
-  if (p === "organisations") return (kivuli.organisations = body.organisations), json({ ok: true });
+  if (p === "organisations") {
+    kivuli.organisations = body.organisations;
+    kivuli.refused.push(...(body.refused ?? []));
+    const done = new Set([...body.organisations, ...(body.refused ?? [])].map((o: Json) => o.client_id));
+    kivuli.create = kivuli.create.filter((c) => !done.has(c.client_id));
+    return json({ ok: true, create: kivuli.create, clients: kivuli.clients });
+  }
   if (p === "indicators") return json({ complete: kivuli.complete, count: kivuli.indicators.length, items: kivuli.indicators });
   if (p === "handoffs") return json({ waiting: kivuli.waiting, open: kivuli.open });
   if (p === "context") return json({ known: true, harmless: false, first_seen: "2026-12-01T00:00:00+00:00", last_seen: null, listed_by: ["ThreatFox"], malware: ["QakBot"], actors: ["Akira"], victims: ["Other Client Ltd"], notes: [], findings: [], mentions: 1, url: null });
@@ -184,6 +195,78 @@ describe("Kivuli link: leaked accounts", () => {
     expect([byId[8].state, byId[9].state, byId[10].state, byId[11].state]).toEqual(["refused", "refused", "refused", "open"]);
     expect(byId[11].note).toContain("contact them yourself");
     expect(await t.db.withTenant(other.tenantId, async (tx) => (await tx.query("SELECT id FROM incidents")).rows)).toEqual([]);
+  });
+});
+
+describe("Kivuli link: one client list", () => {
+  const made = () => sql("SELECT id, name, slug, status, industry, external_ref FROM organizations WHERE external_source = 'kivuli' ORDER BY created_at");
+  const view = (organisationId: string, extra: Json = {}): Json => ({
+    organisation_id: organisationId, client_id: 5, name: "Acme Bank Ltd", url: "https://kivuli.example/clients/5", domains: ["acme.example"], open_alerts: 4, urgent_alerts: 1, leaked_logins: 9, grade: "C", contact: ["amina@acme.example"], ...extra,
+  });
+
+  it("makes an organization for a client of Kivuli's, once, and says so in the audit log", async () => {
+    kivuli.create = [{ client_id: 5, name: "Acme Bank Ltd", industry: "banking" }];
+    const [one, two] = await Promise.all([sync(), sync()]);
+    expect([one.status, two.status]).toEqual([200, 200]);
+    kivuli.create = [{ client_id: 5, name: "Acme Bank Ltd", industry: "banking" }]; // the answer was lost
+    await sync();
+    const orgs = await made();
+    expect(orgs).toEqual([{ id: expect.any(String), name: "Acme Bank Ltd", slug: "acme-bank-ltd", status: "onboarding", industry: "banking", external_ref: `${integrationId}:5` }]);
+    expect(kivuli.organisations.find((o) => o.id === orgs[0]!.id)).toMatchObject({ client_id: 5, industry: "banking", devices: 0, incidents: 0, urgent: 0, url: expect.stringMatching(new RegExp(`/organizations\\?id=${orgs[0]!.id}$`)) });
+    expect(kivuli.organisations.filter((o) => o.client_id !== undefined)).toHaveLength(1);
+    expect(await sql("SELECT actor_kind, target_id FROM audit_log WHERE action = 'organization.created' AND organization_id = $1", [orgs[0]!.id])).toEqual([{ actor_kind: "system", target_id: orgs[0]!.id }]);
+  });
+
+  it("gives each its own address, whatever the name", async () => {
+    kivuli.create = [{ client_id: 6, name: "ACME Bank, Ltd." }, { client_id: 7, name: "银行" }, { client_id: 8, name: "Société Générale" }, { client_id: 0, name: "no number" }, { nonsense: true }];
+    await sync();
+    expect((await made()).slice(1).map((o) => o.slug)).toEqual(["acme-bank-ltd-2", "client", "societe-generale"]);
+  });
+
+  it("says why when it cannot, and does not reopen one that was closed here", async () => {
+    vi.spyOn(t.services.quota, "assertCapacity").mockRejectedValueOnce(new HttpError(402, "quota_exceeded", "The plan allows 5 organizations; 5 are in use"));
+    await sql("UPDATE organizations SET status = 'offboarded' WHERE external_ref = $1 RETURNING id", [`${integrationId}:6`]);
+    kivuli.refused = [];
+    kivuli.create = [{ client_id: 9, name: "One Too Many" }, { client_id: 6, name: "ACME Bank, Ltd." }];
+    expect((await sync()).status).toBe(200);
+    expect(kivuli.refused).toEqual([
+      { client_id: 9, reason: "The plan allows 5 organizations; 5 are in use in Bloody." },
+      { client_id: 6, reason: "ACME Bank, Ltd. is offboarded in Bloody. Open it again there first." },
+    ]);
+    expect(await made()).toHaveLength(4);
+  });
+
+  it("counts devices and open incidents of each organization, and of no other", async () => {
+    const org = tenant.orgIds[1]!;
+    await sql("INSERT INTO agents (tenant_id, organization_id, hostname, platform, version, engine) VALUES ($1, $2, 'pc-1', 'windows', '1', 'bloody'), ($1, $2, 'pc-2', 'linux', '1', 'bloody') RETURNING id", [tenant.tenantId, org]);
+    await sync();
+    const [{ n, urgent }] = (await sql("SELECT count(*)::int AS n, count(*) FILTER (WHERE severity IN ('high', 'critical'))::int AS urgent FROM incidents WHERE organization_id = $1 AND status = 'new'", [org])) as [Json];
+    expect(n).toBeGreaterThan(0);
+    expect(kivuli.organisations.find((o) => o.id === org)).toMatchObject({ devices: 2, incidents: n, urgent });
+    expect(kivuli.organisations.find((o) => o.id === tenant.orgIds[0])).toMatchObject({ devices: 0 });
+  });
+
+  it("shows our own staff how a client looks from outside, and nobody else", async () => {
+    const org = tenant.orgIds[0]!;
+    const other = await createTenant(t, { orgs: 1 });
+    kivuli.clients = [view(org), view(other.orgIds[0]!, { client_id: 6 }), { organisation_id: tenant.orgIds[1], worded: "differently" }];
+    await sync();
+    const [stored] = await sql("SELECT sync_state->'clients' AS clients FROM integrations WHERE id = $1", [integrationId]);
+    expect(stored!.clients.map((c: Json) => c.organisation_id)).toEqual([org]);
+    const path = (id: string) => `/intel/kivuli/organizations/${id}`;
+    expect((await admin.get(path(org))).body).toMatchObject({ connected: true, email: true, client: { grade: "C", open_alerts: 4, leaked_logins: 9, contact: ["amina@acme.example"] } });
+    expect((await admin.get(path(tenant.orgIds[1]!))).body).toEqual({ connected: true, client: null, email: false });
+    expect((await admin.get(path(other.orgIds[0]!))).status).toBe(404);
+    for (const role of ["customer_viewer", "org_admin"] as const) {
+      const person = await createUser(t, tenant.tenantId, { roles: [{ role, organizationId: org }], organizationId: org });
+      const res = await api(t.app, { token: (await login(t.app, person.email)).token }).get(path(org));
+      expect(res.status).toBe(403);
+      expect(JSON.stringify(res.body)).not.toContain("amina");
+    }
+    expect(JSON.stringify((await admin.get(`/integrations/${integrationId}`)).body)).not.toContain("amina");
+    kivuli.clients = [];
+    await sync();
+    expect((await admin.get(path(org))).body.client).toBeNull();
   });
 });
 

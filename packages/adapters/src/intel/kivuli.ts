@@ -10,7 +10,8 @@ import { buildIndicatorRecord, parseTlp, type IndicatorRecord, type IntelParseRe
  * (`<endpoint>/bloody/sync/*`, bearer key made on Kivuli's Bloody link page); Kivuli never calls
  * back. It collects the complete list of indicators worth matching, asks what is known about one
  * observable, picks up leaked accounts an analyst handed over to become incidents, and tells Kivuli
- * who works here, so one key and one account open and close both platforms.
+ * who works here, so one key and one account open and close both platforms. The list of clients is
+ * kept in Kivuli: each side is told what the other knows about the ones they share.
  */
 
 export const KIVULI_SOURCE = "kivuli";
@@ -135,8 +136,49 @@ export async function pullKivuliIndicators(client: EngineClient): Promise<IntelP
   return out;
 }
 
-export async function sendOrganisations(client: EngineClient, organisations: Array<{ id: string; name: string }>): Promise<void> {
-  await client.post("/bloody/sync/organisations", { json: { organisations: organisations.map((o) => ({ id: o.id, name: o.name.slice(0, 200) })) }, retry: true });
+export interface KivuliOrganisation {
+  id: string;
+  name: string;
+  /** The Kivuli client it was made for. */
+  client_id?: number;
+  industry?: string;
+  url?: string;
+  devices?: number;
+  incidents?: number;
+  urgent?: number;
+}
+
+/** A client someone in Kivuli asked to have here too. */
+const KivuliNewClient = z.object({ client_id: z.number().int().positive(), name: Text(200).pipe(z.string().min(1)), industry: Text(100).default("") });
+export type KivuliNewClient = z.infer<typeof KivuliNewClient>;
+
+/** How a client looks from outside, and who there reads our mail. */
+export const KivuliClientView = z.object({
+  organisation_id: z.guid(),
+  client_id: z.number().int().positive(),
+  name: Text(200),
+  url: z.string().url().max(2048).regex(/^https?:/),
+  domains: z.array(Text(255)).max(100),
+  open_alerts: z.number().int().nonnegative(),
+  urgent_alerts: z.number().int().nonnegative(),
+  leaked_logins: z.number().int().nonnegative(),
+  grade: Text(4).nullable(),
+  contact: z.array(Text(254)).max(5),
+});
+export type KivuliClientView = z.infer<typeof KivuliClientView>;
+
+const each = <S extends z.ZodTypeAny>(schema: S, items: unknown[]): z.output<S>[] => items.flatMap((i) => (({ success, data }) => (success ? [data] : []))(schema.safeParse(i)));
+
+/**
+ * Our organisations, and the clients we could not take on. Answers with the ones to make here and
+ * the clients both platforms share. An older Kivuli answers with neither, and an entry it words
+ * differently one day is passed over: leaked accounts must not wait for that.
+ */
+export async function sendOrganisations(client: EngineClient, organisations: KivuliOrganisation[], refused: Array<{ client_id: number; reason: string }> = []): Promise<{ create: KivuliNewClient[]; clients: KivuliClientView[] }> {
+  const json = { organisations: organisations.map((o) => ({ ...o, name: o.name.slice(0, 200) })), ...(refused.length > 0 ? { refused: refused.map((r) => ({ ...r, reason: r.reason.slice(0, 300) })) } : {}) };
+  const res = await client.post<unknown>("/bloody/sync/organisations", { json, retry: true });
+  const data = checked(z.object({ create: z.array(z.unknown()).max(50).default([]), clients: z.array(z.unknown()).max(2000).default([]) }), res.data, "its answer to the organisations");
+  return { create: each(KivuliNewClient, data.create), clients: each(KivuliClientView, data.clients) };
 }
 
 /** Someone who works across all organisations. Keys are the public halves of their phone keys: enough to check a sign-in, never to make one. */

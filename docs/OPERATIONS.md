@@ -439,8 +439,10 @@ to Bloody.
 2. Here: Integrations → Engine catalog → Kivuli. The address is Kivuli's own, followed by
    `/api`, for example `https://kivuli.example.org/api`. Paste the key. Leave the connection
    tenant-wide: leaks find their organisation by its domains.
-3. In Kivuli, on the same page: give each organisation its domains.
-4. Here: give each client an email channel (Settings → Notification Channels) scoped to its organisation.
+3. In Kivuli, on the Clients page: link each organisation to its client, or add it as one. It has
+   the client's domains from then on.
+4. Here: open the organisation (Organizations → its name) and press *Use this address* if Kivuli has a
+   confirmed contact, or add an email channel for it under Settings → Notification Channels.
    Without one, the incident still lists the reset steps but no email is prepared.
 
 What to expect:
@@ -459,6 +461,16 @@ What to expect:
 - Link one Bloody account only. A second would replace the first one's organisations and staff
   in Kivuli.
 
+**One client list.** Kivuli's Clients page is the list for both platforms.
+
+- A client added there with *Add them to Bloody too* becomes an organization here on the next
+  scheduler tick, with status `onboarding`. If that is refused, Kivuli shows why.
+- An organization made here is offered there. Someone decides whether it is a client.
+- *Seen from outside* on an organization shows Kivuli's grade, open alerts and leaked logins. Only
+  staff with tenant-wide `intel:read` see it, never the client's own users.
+- Removing or unlinking a client in Kivuli changes nothing here. When a client leaves, close the
+  organization here as well.
+
 **One staff list.** Everyone with a tenant-wide role here is listed on Kivuli's Bloody link page.
 A Kivuli administrator presses *Give access* once per person and picks their role there. Then:
 
@@ -471,7 +483,8 @@ A Kivuli administrator presses *Give access* once per person and picks their rol
 - The link key can open every linked Kivuli account, so guard it like an administrator's. It is
   stored encrypted here and never shown again; *Disconnect* in Kivuli ends it at once.
 
-Update Kivuli before Bloody: the staff list needs Kivuli's side to exist.
+Update Kivuli before Bloody. The staff list needs Kivuli's side to exist; the client list works
+once both are updated, and either order is safe.
 
 ### When someone cannot sign in
 

@@ -1,14 +1,15 @@
 import {
   EngineError, kivuliContext, kivuliRef, openKivuli, pullHandoffs, pullKivuliIndicators, reportHandoff, sendOrganisations, sendStaff, KIVULI_SOURCE,
-  type EngineClient, type IndicatorRecord, type KivuliColleague, type KivuliContext, type KivuliHandoff, type KivuliReport,
+  type EngineClient, type IndicatorRecord, type KivuliClientView, type KivuliColleague, type KivuliContext, type KivuliHandoff, type KivuliNewClient, type KivuliOrganisation, type KivuliReport,
 } from "@bloody/adapters";
 import type { IndicatorType } from "@bloody/contracts";
 import { normalizeIndicatorValue, type RiskEngine } from "@bloody/engines";
-import { SYSTEM_ACTOR } from "../audit/audit.js";
-import type { Database } from "../db/pool.js";
+import { SYSTEM_ACTOR, writeAudit } from "../audit/audit.js";
+import type { Database, Queryable } from "../db/pool.js";
 import { HttpError } from "../http/errors.js";
 import type { PipelineLogger } from "../pipeline/analytics.js";
 import type { Row } from "../repo/mappers.js";
+import type { QuotaService } from "./commercial.js";
 import type { DomainEventBus } from "./domain-events.js";
 import { createIncident } from "./incidents.js";
 import type { IntegrationService } from "./integrations.js";
@@ -28,6 +29,9 @@ import type { ResponseService } from "./response.js";
  *  - Staff, every tick and at once when someone changes: this is the staff list for both
  *    platforms. Kivuli lets in the people an administrator there linked, with the same phone key
  *    or by "Open Kivuli" here, and closes their account when it is closed here.
+ *  - Clients, every tick: Kivuli keeps the client list for both platforms. A client someone there
+ *    asked to have here becomes an organization, and Kivuli's outside view of every shared client
+ *    is kept for our own staff. Nothing is ever closed from there: devices stay protected.
  */
 
 const INDICATOR_INTERVAL_MS = 60 * 60_000;
@@ -43,6 +47,7 @@ export interface KivuliServiceDeps {
   intel: IntelService;
   responses: ResponseService;
   risk: RiskEngine;
+  quota: QuotaService;
   events: DomainEventBus;
   publicUrl: string;
   /** The domain passkeys belong to: Kivuli can use them only when it names the same one. */
@@ -176,7 +181,8 @@ export class KivuliService {
     const parts = [`${summary.created} new, ${summary.updated} updated and ${withdrawn} withdrawn indicator(s)`];
     if (matches > 0) parts.push(`${matches} match(es) in recent events`);
     if (leaks.created > 0) parts.push(`${leaks.created} incident(s) opened from leaked accounts`);
-    return { summary, message: parts.join(", "), state: leaks.linked ? { staff: leaks.linked } : {}, report: { received: summary.received, created: summary.created, updated: summary.updated, revoked: withdrawn, skipped: summary.skipped.length, matches, incidents: leaks.created } };
+    if (leaks.added > 0) parts.push(`${leaks.added} organization(s) made for Kivuli's clients`);
+    return { summary, message: parts.join(", "), state: { ...(leaks.linked ? { staff: leaks.linked } : {}), ...(leaks.clients ? { clients: leaks.clients } : {}) }, report: { received: summary.received, created: summary.created, updated: summary.updated, revoked: withdrawn, skipped: summary.skipped.length, matches, incidents: leaks.created } };
   }
 
   /** What Kivuli knows about one observable, or that it is not connected. */
@@ -192,6 +198,102 @@ export class KivuliService {
       }
       throw new HttpError(502, "kivuli_unreachable", "Kivuli could not answer just now. Try again in a minute.");
     }
+  }
+
+  // ─── Clients ─────────────────────────────────────────────────────────────
+
+  /** Kivuli's outside view of one organization, as of the last tick. Null when it is not a client there. */
+  async client(tenantId: string, organizationId: string): Promise<{ connected: false } | { connected: true; client: KivuliClientView | null; email: boolean }> {
+    const row = await this.ownConnection(tenantId);
+    if (!row) return { connected: false };
+    const all = ((row.sync_state as { clients?: KivuliClientView[] } | null) ?? {}).clients ?? [];
+    return { connected: true, client: all.find((c) => c.organisation_id === organizationId) ?? null, email: (await this.emailChannels(tenantId, organizationId)).length > 0 };
+  }
+
+  /** Every organization Kivuli may hear about, with how it is doing. */
+  private async organisations(tenantId: string, connection: string, scope: string | null): Promise<KivuliOrganisation[]> {
+    const { rows } = await this.deps.db.withTenant(tenantId, (tx) =>
+      tx.query<{ id: string; name: string; industry: string | null; client: string | null; devices: number; incidents: number; urgent: number }>(
+        `SELECT o.id, o.name, o.industry, CASE WHEN o.external_source = $2 AND o.external_ref LIKE $3 || ':%' THEN split_part(o.external_ref, ':', 2) END AS client,
+                coalesce(a.n, 0)::int AS devices, coalesce(i.n, 0)::int AS incidents, coalesce(i.urgent, 0)::int AS urgent
+           FROM organizations o
+           LEFT JOIN (SELECT organization_id, count(*) AS n FROM agents GROUP BY 1) a ON a.organization_id = o.id
+           LEFT JOIN (SELECT organization_id, count(*) AS n, count(*) FILTER (WHERE severity IN ('critical', 'high')) AS urgent
+                        FROM incidents WHERE status IN ('new', 'triage', 'investigating', 'contained') GROUP BY 1) i ON i.organization_id = o.id
+          WHERE o.status IN ('active', 'onboarding') AND ($1::uuid IS NULL OR o.id = $1) ORDER BY o.name LIMIT 2000`,
+        [scope, KIVULI_SOURCE, connection],
+      ),
+    );
+    return rows.map((o) => ({
+      id: o.id, name: o.name, url: `${this.home()}/organizations?id=${o.id}`, devices: o.devices, incidents: o.incidents, urgent: o.urgent,
+      ...(o.client ? { client_id: Number(o.client) } : {}), ...(o.industry ? { industry: o.industry.slice(0, 100) } : {}),
+    }));
+  }
+
+  /**
+   * Make an organization for a client of Kivuli's, once. The reference names this connection too:
+   * the same number in another Kivuli is another client, whose leaks must not land here.
+   */
+  private async makeOrganisation(tenantId: string, connection: string, c: KivuliNewClient): Promise<"made" | "there" | { refused: string }> {
+    const ref = `${connection}:${c.client_id}`;
+    try {
+      return await this.deps.db.withTenant(tenantId, async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`kivuli:${tenantId}:organisations`]);
+        const { rows } = await tx.query<{ name: string; status: string }>("SELECT name, status FROM organizations WHERE external_source = $1 AND external_ref = $2", [KIVULI_SOURCE, ref]);
+        if (rows[0]) return ["active", "onboarding"].includes(rows[0].status) ? "there" : { refused: `${rows[0].name} is ${rows[0].status} in Bloody. Open it again there first.` };
+        await this.deps.quota.assertCapacity(tx, tenantId, "organizations", 1);
+        const slug = await this.freeSlug(tx, c.name);
+        const made = await tx.query<{ id: string }>(
+          "INSERT INTO organizations (tenant_id, name, slug, industry, status, external_source, external_ref) VALUES ($1, $2, $3, $4, 'onboarding', $5, $6) RETURNING id",
+          [tenantId, c.name, slug, c.industry || null, KIVULI_SOURCE, ref],
+        );
+        const id = made.rows[0]!.id;
+        await writeAudit(tx, SYSTEM_ACTOR(tenantId, `integration:${connection}`), { action: "organization.created", organizationId: id, targetKind: "organization", targetId: id, details: { name: c.name, slug, kivuliClient: c.client_id } });
+        return "made";
+      });
+    } catch (err) {
+      if (err instanceof HttpError && err.statusCode < 500) return { refused: `${err.message} in Bloody.` };
+      throw err;
+    }
+  }
+
+  private async freeSlug(tx: Queryable, name: string): Promise<string> {
+    const plain = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 55).replace(/-+$/, "");
+    const base = plain.length >= 2 ? plain : `client-${plain}`.replace(/-+$/, "");
+    const taken = new Set((await tx.query<{ slug: string }>("SELECT slug FROM organizations WHERE slug = $1 OR slug LIKE $1 || '-%'", [base])).rows.map((r) => r.slug));
+    let slug = base;
+    for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
+    return slug;
+  }
+
+  /** Tell Kivuli who we look after, and take on the clients it was asked to pass on. */
+  private async tellOrganisations(tenantId: string, row: Row, client: EngineClient, own: boolean): Promise<{ orgs: KivuliOrganisation[]; added: number; clients: KivuliClientView[] | null }> {
+    const connection = String(row.id);
+    const scope = (row.organization_id as string | null) ?? null;
+    let orgs = await this.organisations(tenantId, connection, scope);
+    let answer = await sendOrganisations(client, orgs);
+    let added = 0;
+    if (own && answer.create.length > 0) {
+      const refused: Array<{ client_id: number; reason: string }> = [];
+      for (const c of answer.create) {
+        const done = await this.makeOrganisation(tenantId, connection, c);
+        if (done === "made") added++;
+        else if (done !== "there") refused.push({ client_id: c.client_id, reason: done.refused });
+      }
+      orgs = await this.organisations(tenantId, connection, scope);
+      answer = await sendOrganisations(client, orgs, refused);
+    }
+    if (!own) return { orgs, added, clients: null };
+    const ours = new Set(orgs.map((o) => o.id));
+    const clients = answer.clients.filter((c) => ours.has(c.organisation_id));
+    await this.deps.db.withTenant(tenantId, (tx) =>
+      tx.query("UPDATE integrations SET sync_state = sync_state || jsonb_build_object('clients', $2::jsonb) WHERE id = $1 AND sync_state->'clients' IS DISTINCT FROM $2::jsonb", [row.id, JSON.stringify(clients)]),
+    );
+    return { orgs, added, clients };
+  }
+
+  private home(): string {
+    return this.deps.publicUrl.replace(/\/$/, "");
   }
 
   // ─── Staff ───────────────────────────────────────────────────────────────
@@ -330,12 +432,9 @@ export class KivuliService {
 
   // ─── Leaked accounts ─────────────────────────────────────────────────────
 
-  private async exchange(tenantId: string, row: Row, client: EngineClient): Promise<{ created: number; linked: string[] | null }> {
-    const scope = (row.organization_id as string | null) ?? null;
-    const orgs = await this.deps.db.withTenant(tenantId, async (tx) =>
-      (await tx.query<{ id: string; name: string }>("SELECT id, name FROM organizations WHERE status IN ('active', 'onboarding') AND ($1::uuid IS NULL OR id = $1) ORDER BY name LIMIT 2000", [scope])).rows,
-    );
-    await sendOrganisations(client, orgs);
+  private async exchange(tenantId: string, row: Row, client: EngineClient): Promise<{ created: number; added: number; linked: string[] | null; clients: KivuliClientView[] | null }> {
+    const own = row.organization_id === null && (await this.ownConnection(tenantId))?.id === row.id;
+    const { orgs, added, clients } = await this.tellOrganisations(tenantId, row, client, own);
     const { waiting, unreadable, open } = await pullHandoffs(client);
     const allowed = new Set(orgs.map((o) => o.id));
     let created = 0;
@@ -363,12 +462,11 @@ export class KivuliService {
         if (incident.status !== o.incident_status || incident.id !== o.incident_id) await reportHandoff(client, o.id, this.progress(incident));
       });
     }
-    const own = scope === null && (await this.ownConnection(tenantId))?.id === row.id;
-    return { created, linked: own ? await this.inTurn(tenantId, () => this.tellStaff(tenantId, row, client)) : null };
+    return { created, added, clients, linked: own ? await this.inTurn(tenantId, () => this.tellStaff(tenantId, row, client)) : null };
   }
 
   private progress(i: { id: string; number: number; status: string }): KivuliReport {
-    return { state: "open", incident_id: i.id, incident_number: i.number, incident_status: i.status, incident_url: `${this.deps.publicUrl.replace(/\/$/, "")}/incidents/${i.id}` };
+    return { state: "open", incident_id: i.id, incident_number: i.number, incident_status: i.status, incident_url: `${this.home()}/incidents/${i.id}` };
   }
 
   /** The incident, or the one it was merged into. */
@@ -428,9 +526,13 @@ export class KivuliService {
     return { id: result.id, number: result.number, status: result.status, created: result.view !== null };
   }
 
+  private emailChannels(tenantId: string, organizationId: string): Promise<Array<{ id: string }>> {
+    return this.deps.db.withTenant(tenantId, async (tx) => (await tx.query<{ id: string }>("SELECT id FROM notification_channels WHERE enabled AND kind = 'email' AND organization_id = $1 ORDER BY created_at LIMIT 5", [organizationId])).rows);
+  }
+
   /** Draft the message asking the client to reset the passwords. It is sent only once a person approves it. */
   private async proposeReset(tenantId: string, h: KivuliHandoff, incidentId: string): Promise<string> {
-    const channels = await this.deps.db.withTenant(tenantId, async (tx) => (await tx.query<{ id: string }>("SELECT id FROM notification_channels WHERE enabled AND kind = 'email' AND organization_id = $1 ORDER BY created_at LIMIT 5", [h.organisation_id])).rows);
+    const channels = await this.emailChannels(tenantId, h.organisation_id);
     if (channels.length === 0) return "The incident lists the reset steps. No email channel is set up for this client in Bloody, so contact them yourself.";
     const { subject, body } = resetRequest(h);
     await this.deps.responses.request(

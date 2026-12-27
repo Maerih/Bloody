@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { kivuliIndicatorToRecord, kivuliRef } from "./kivuli.js";
+import { createKivuliClient, kivuliIndicatorToRecord, kivuliRef, sendOrganisations } from "./kivuli.js";
 import { IndicatorRecord } from "./types.js";
 
 const base = {
@@ -32,5 +32,26 @@ describe("Kivuli connector", () => {
     const url = `https://evil.example/${"a".repeat(1900)}`;
     expect(kivuliRef("url", url)).toHaveLength("kivuli:url:".length + 64);
     expect(kivuliRef("url", url)).not.toBe(kivuliRef("url", `${url}b`));
+  });
+});
+
+describe("the shared client list", () => {
+  const answering = (body: unknown, sent: unknown[] = []) =>
+    createKivuliClient({
+      baseUrl: "https://kivuli.example/api", key: "kv_test", resolveHost: false,
+      fetch: (async (_url: unknown, init?: RequestInit) => (sent.push(JSON.parse(String(init?.body))), new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } }))) as typeof fetch,
+    });
+  const org = { id: "0b8f7a3e-5a51-4c44-9d3a-111111111111", name: "Acme" };
+
+  it("still works with a Kivuli that has none", async () => {
+    const sent: unknown[] = [];
+    expect(await sendOrganisations(answering({ ok: true }, sent), [org])).toEqual({ create: [], clients: [] });
+    expect(sent).toEqual([{ organisations: [org] }]);
+  });
+
+  it("passes over entries it cannot read, and a link that is not a web address", async () => {
+    const client = { organisation_id: org.id, client_id: 5, name: "Acme", url: "https://kivuli.example/clients/5", domains: [], open_alerts: 0, urgent_alerts: 0, leaked_logins: 0, grade: null, contact: [] };
+    const answer = await sendOrganisations(answering({ ok: true, create: [{ client_id: 1, name: " \u0000 " }, { client_id: 2, name: "Beta" }], clients: [client, { ...client, url: "javascript:alert(1)" }] }), [org]);
+    expect(answer).toEqual({ create: [{ client_id: 2, name: "Beta", industry: "" }], clients: [client] });
   });
 });

@@ -834,6 +834,29 @@ export function useKivuliContext(type: string, value: string, options: { enabled
   });
 }
 
+export interface KivuliClient {
+  client_id: number;
+  name: string;
+  url: string;
+  domains: string[];
+  open_alerts: number;
+  urgent_alerts: number;
+  leaked_logins: number;
+  grade: string | null;
+  contact: string[];
+}
+
+/** GET /intel/kivuli/organizations/:id — how one organization looks from outside. `client` is null when it is not a client there. */
+export function useKivuliClient(organizationId: string, options: { enabled?: boolean } = {}) {
+  return useQuery<{ connected: false } | { connected: true; client: KivuliClient | null; email: boolean }, ApiError>({
+    queryKey: ["intel-kivuli-client", organizationId],
+    queryFn: ({ signal }) => api.get(`/intel/kivuli/organizations/${enc(organizationId)}`, { signal }),
+    enabled: options.enabled ?? true,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
 /** GET /intel/sources — feeds that contributed indicators (MISP, OpenCTI, manual…). */
 export function useIntelSources(options: ListOptions = {}) {
   const orgId = useScope(undefined);
