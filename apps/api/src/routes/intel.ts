@@ -3,7 +3,7 @@ import { z } from "zod";
 import { IndicatorType, Severity, Uuid } from "@bloody/contracts";
 import { parseMispAttributes, parseStixBundle } from "@bloody/adapters";
 import { recordAudit } from "../audit/audit.js";
-import { assertRecordAccess, canAnywhere, requireAuth, requirePermission, resolveOrgFilter } from "../auth/rbac.js";
+import { assertRecordAccess, canAnywhere, orgScopeFor, requireAuth, requirePermission, resolveOrgFilter } from "../auth/rbac.js";
 import type { AppServices } from "../context.js";
 import { HttpError, badRequest, forbidden } from "../http/errors.js";
 import { IdParam, Limit, csvOf, decodeCursor, likePattern } from "../http/params.js";
@@ -337,6 +337,17 @@ export async function intelRoutes(app: FastifyInstance, s: AppServices): Promise
   };
   app.post("/intel/retro-hunt", { config: { ...cti, audit: "intel.retro_hunt" } }, (request) => retroHunt(request));
   app.post("/intel/matches/retro-hunt", { config: { ...cti, audit: "intel.retro_hunt" } }, (request) => retroHunt(request));
+
+  /**
+   * What Kivuli knows about one address, file or domain. The answer can name other clients' groups
+   * and victims, so it is for SCIAT's own analysts (a tenant-wide intel:read), never a customer login.
+   */
+  app.get("/intel/kivuli", { config: cti }, async (request) => {
+    const auth = requireAuth(request);
+    const q = parse(z.object({ type: IndicatorType, value: z.string().trim().min(3).max(1024) }), request.query);
+    if (orgScopeFor(auth, "intel:read") !== "all") throw forbidden("Kivuli's answers are for SCIAT analysts");
+    return s.kivuli.context(auth.tenantId, q.type, q.value);
+  });
 
   app.get("/intel/sources", { config: cti }, async (request) => {
     const auth = requireAuth(request);

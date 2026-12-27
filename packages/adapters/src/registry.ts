@@ -165,6 +165,7 @@ export function createDefaultRegistry(opts: BuiltinAdapterOptions = {}): Adapter
 export const INTEL_CONNECTORS = [
   { key: "misp", consumes: "POST /attributes/restSearch (JSON) → indicator records", engine: true },
   { key: "opencti", consumes: "GraphQL indicators query → indicator records", engine: true },
+  { key: "kivuli", consumes: "Kivuli's Bloody link → indicator records, context and leaked-account incidents", engine: true },
   { key: "stix", consumes: "STIX 2.1 bundles (files, TAXII collection exports) → indicator records", engine: false },
   ...OPEN_INTEL_SOURCES.filter((s) => s.key === "cisa_kev" || s.key === "first_epss").map((s) => ({ key: s.key, consumes: s.name, engine: false })),
 ] as const;

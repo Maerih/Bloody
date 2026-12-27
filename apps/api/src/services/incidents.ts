@@ -81,6 +81,8 @@ export interface CreateIncidentParams {
   identityIds: string[];
   attack: AttackTechnique[];
   createdBy: string;
+  /** Set when another platform reported it; `ref` identifies the report there. */
+  external?: { source: string; ref: string } | undefined;
 }
 
 /**
@@ -121,8 +123,8 @@ export async function createIncident(tx: Queryable, risk: RiskEngine, actor: Aud
   const lastSeen = alertRows.map((a) => String(a.last_seen_at)).sort().at(-1) ?? null;
   const { rows } = await tx.query<Row>(
     `INSERT INTO incidents (tenant_id, organization_id, number, title, summary, severity, status, risk_score, risk, attack, asset_ids, identity_ids, source,
-                            escalation_reasons, first_seen_at, last_seen_at, detected_at, created_by)
-     VALUES ($1, $2, next_incident_number($1), $3, $4, $5, 'new', $6, $7::jsonb, $8::jsonb, $9, $10, 'manual', $11, $12, $13, now(), $14)
+                            escalation_reasons, first_seen_at, last_seen_at, detected_at, created_by, external_source, external_ref)
+     VALUES ($1, $2, next_incident_number($1), $3, $4, $5, 'new', $6, $7::jsonb, $8::jsonb, $9, $10, $15, $11, $12, $13, now(), $14, $16, $17)
      RETURNING *`,
     [
       p.tenantId,
@@ -139,6 +141,9 @@ export async function createIncident(tx: Queryable, risk: RiskEngine, actor: Aud
       firstSeen,
       lastSeen,
       p.createdBy,
+      p.external ? "integration" : "manual",
+      p.external?.source ?? null,
+      p.external?.ref ?? null,
     ],
   );
   let incident = rows[0]!;
@@ -169,8 +174,8 @@ export async function createIncident(tx: Queryable, risk: RiskEngine, actor: Aud
     await tx.query("ROLLBACK TO SAVEPOINT link_incident");
     onGraphError(err);
   }
-  await writeAudit(tx, actor, { action: "incident.created", organizationId: view.organizationId, targetKind: "incident", targetId: view.id, details: { number: view.number, severity: view.severity, riskScore: view.riskScore, alerts: view.alertCount, source: "manual" } });
-  await escalateCritical(tx, actor, view, `Critical incident declared manually. ${assessment.summary}`);
+  await writeAudit(tx, actor, { action: "incident.created", organizationId: view.organizationId, targetKind: "incident", targetId: view.id, details: { number: view.number, severity: view.severity, riskScore: view.riskScore, alerts: view.alertCount, source: p.external?.source ?? "manual" } });
+  await escalateCritical(tx, actor, view, `Critical incident ${p.external ? `reported by ${p.external.source}` : "declared manually"}. ${assessment.summary}`);
   return view;
 }
 

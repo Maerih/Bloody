@@ -1,0 +1,361 @@
+import { kivuliContext, kivuliRef, pullHandoffs, pullKivuliIndicators, reportHandoff, sendOrganisations, KIVULI_SOURCE, type EngineClient, type IndicatorRecord, type KivuliContext, type KivuliHandoff, type KivuliReport } from "@bloody/adapters";
+import type { IndicatorType } from "@bloody/contracts";
+import { normalizeIndicatorValue, type RiskEngine } from "@bloody/engines";
+import { SYSTEM_ACTOR } from "../audit/audit.js";
+import type { Database } from "../db/pool.js";
+import { HttpError } from "../http/errors.js";
+import type { PipelineLogger } from "../pipeline/analytics.js";
+import type { Row } from "../repo/mappers.js";
+import type { DomainEventBus } from "./domain-events.js";
+import { createIncident } from "./incidents.js";
+import type { IntegrationService } from "./integrations.js";
+import type { IntelService, UpsertSummary } from "./intel.js";
+import type { ResponseService } from "./response.js";
+
+/**
+ * The link with Kivuli, SCIAT's dark-web intelligence platform. Bloody does all the calling.
+ *
+ *  - Indicators, hourly: the full current list is compared with the stored one. New and changed
+ *    entries are saved, entries Kivuli dropped are withdrawn, and new ones are matched against
+ *    the last week of stored events. An indicator an analyst revoked here stays revoked.
+ *  - Leaked accounts, every scheduler tick: each hand-off becomes one incident in the
+ *    organization an analyst chose in Kivuli, plus a message to the client asking for the
+ *    password reset that waits for approval. Progress is reported back until it is resolved.
+ *  - Context, on request: what Kivuli knows about one observable.
+ */
+
+const INDICATOR_INTERVAL_MS = 60 * 60_000;
+const RETRY_AFTER_MS = 5 * 60_000;
+const HUNT_DAYS = 7;
+const BATCH = 500;
+/** Marks entries withdrawn by Kivuli, to tell them from ones an analyst revoked by hand. */
+const WITHDRAWN = "kivuli:withdrawn";
+
+export interface KivuliServiceDeps {
+  db: Database;
+  integrations: IntegrationService;
+  intel: IntelService;
+  responses: ResponseService;
+  risk: RiskEngine;
+  events: DomainEventBus;
+  publicUrl: string;
+  log: PipelineLogger;
+  now: () => number;
+}
+
+interface StoredIndicator {
+  id: string;
+  external_ref: string;
+  confidence: number;
+  severity: string;
+  malware: string | null;
+  threat_actor: string | null;
+  expires_at: string | Date | null;
+  revoked: boolean;
+  tags: string[];
+}
+
+export function unchanged(stored: StoredIndicator, r: IndicatorRecord): boolean {
+  const expiry = (v: string | Date | null) => (v === null ? null : new Date(v).getTime());
+  return (
+    !stored.revoked &&
+    Number(stored.confidence) === r.confidence &&
+    stored.severity === r.severity &&
+    stored.malware === r.malware &&
+    stored.threat_actor === r.threatActor &&
+    expiry(stored.expires_at) === expiry(r.expiresAt)
+  );
+}
+
+/**
+ * Storage tidies values further than the connector does (two links differing only in their
+ * fragment, say, are one row). References follow the stored value, or two entries would take
+ * turns overwriting that row on every run. Kivuli sends the most confident first; it is kept.
+ */
+export function oncePerStoredValue(records: IndicatorRecord[]): IndicatorRecord[] {
+  const byRef = new Map<string, IndicatorRecord>();
+  for (const r of records) {
+    const externalRef = kivuliRef(r.type, normalizeIndicatorValue(r.type, r.value) ?? r.value);
+    if (!byRef.has(externalRef)) byRef.set(externalRef, { ...r, externalRef });
+  }
+  return [...byRef.values()];
+}
+
+export function incidentSummary(h: KivuliHandoff, known: number): string {
+  const kinds: Record<string, string> = { credential: "leaked password", stealer_log: "taken by malware on a device" };
+  const line = (i: KivuliHandoff["items"][number]) => `- ${i.identity || "unnamed account"}${i.service ? ` on ${i.service}` : ""}: ${kinds[i.kind] ?? i.kind.replace(/_/g, " ")}, seen ${i.seen.slice(0, 10)} in ${i.source}`;
+  const more = h.items.length > 50 ? [`- and ${h.items.length - 50} more, listed in Kivuli`] : [];
+  return [
+    `Kivuli found sign-in details for ${h.domain} outside the company. The passwords themselves were never stored.`,
+    "",
+    ...h.items.slice(0, 50).map(line),
+    ...more,
+    "",
+    "What to do:",
+    ...h.steps.map((s, n) => `${n + 1}. ${s}`),
+    "",
+    known > 0 ? `${known} of these accounts are known here and are linked to this incident.` : "None of these accounts are in Bloody's identity list yet.",
+    ...(h.link ? [`Source: ${h.link}`] : []),
+  ].join("\n");
+}
+
+export function resetRequest(h: KivuliHandoff): { subject: string; body: string } {
+  const listed = h.accounts.slice(0, 50);
+  return {
+    subject: `Please reset ${h.total === 1 ? "a leaked password" : `${h.total} leaked passwords`} at ${h.domain}`,
+    body: [
+      `We found sign-in details for ${h.domain} in leaked data. We do not hold the passwords, but someone else may.`,
+      "",
+      "Accounts:",
+      ...listed.map((a) => `- ${a}`),
+      ...(h.accounts.length > listed.length ? [`- and ${h.accounts.length - listed.length} more, which we can send you`] : []),
+      "",
+      "Please:",
+      ...h.steps.map((s, n) => `${n + 1}. ${s}`),
+      "",
+      "Tell us when this is done, or if any of these accounts is not yours.",
+    ].join("\n"),
+  };
+}
+
+export class KivuliService {
+  constructor(private readonly deps: KivuliServiceDeps) {}
+
+  /** Called by the scheduler. Returns how many connections were contacted. */
+  async syncDue(tenantId: string): Promise<number> {
+    const rows = await this.connections(tenantId);
+    let n = 0;
+    for (const row of rows) {
+      const state = (row.sync_state as { retryAfter?: number } | null) ?? {};
+      if (state.retryAfter && state.retryAfter > this.deps.now()) continue;
+      n++;
+      const last = row.last_sync_at ? new Date(row.last_sync_at as string).getTime() : 0;
+      let error: string | null = null;
+      if (this.deps.now() - last >= INDICATOR_INTERVAL_MS) {
+        const outcome = await this.deps.integrations.sync(tenantId, row, "system:scheduler");
+        if (outcome.status === "failed") error = outcome.message;
+      } else {
+        try {
+          await this.exchange(tenantId, row, await this.deps.integrations.kivuliClient(tenantId, row));
+        } catch (err) {
+          error = err instanceof Error ? err.message.slice(0, 500) : "Kivuli could not be reached";
+        }
+      }
+      if (error) {
+        // Kivuli being down must not slow every scheduler tick, so it is left alone for a few minutes.
+        await this.deps.db.withTenant(tenantId, (tx) =>
+          tx.query("UPDATE integrations SET status = 'failing', last_error = $2, sync_state = sync_state || jsonb_build_object('retryAfter', $3::bigint) WHERE id = $1", [row.id, error, this.deps.now() + RETRY_AFTER_MS]),
+        );
+      } else if (row.status === "failing" || state.retryAfter) {
+        await this.deps.db.withTenant(tenantId, (tx) => tx.query("UPDATE integrations SET status = 'healthy', last_error = NULL, sync_state = sync_state - 'retryAfter' WHERE id = $1", [row.id]));
+      }
+    }
+    return n;
+  }
+
+  /** Everything at once: the sync button, and the hourly run. */
+  async sync(tenantId: string, row: Row): Promise<{ summary: UpsertSummary; message: string; report: Record<string, unknown> }> {
+    const client = await this.deps.integrations.kivuliClient(tenantId, row);
+    const leaks = await this.exchange(tenantId, row, client);
+    const { summary, withdrawn, matches } = await this.indicators(tenantId, (row.organization_id as string | null) ?? null, client);
+    const parts = [`${summary.created} new, ${summary.updated} updated and ${withdrawn} withdrawn indicator(s)`];
+    if (matches > 0) parts.push(`${matches} match(es) in recent events`);
+    if (leaks.created > 0) parts.push(`${leaks.created} incident(s) opened from leaked accounts`);
+    return { summary, message: parts.join(", "), report: { received: summary.received, created: summary.created, updated: summary.updated, revoked: withdrawn, skipped: summary.skipped.length, matches, incidents: leaks.created } };
+  }
+
+  /** What Kivuli knows about one observable, or that it is not connected. */
+  async context(tenantId: string, type: IndicatorType, value: string): Promise<{ connected: false } | ({ connected: true } & KivuliContext)> {
+    const row = (await this.connections(tenantId))[0];
+    if (!row) return { connected: false };
+    try {
+      return { connected: true, ...(await kivuliContext(await this.deps.integrations.kivuliClient(tenantId, row), type, value)) };
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      if ((err as { code?: unknown } | null)?.code === "unauthorized") {
+        throw new HttpError(502, "kivuli_key_refused", "Kivuli no longer accepts this connection's key. Make a new one on its Bloody link page and save it under Integrations.");
+      }
+      throw new HttpError(502, "kivuli_unreachable", "Kivuli could not answer just now. Try again in a minute.");
+    }
+  }
+
+  private connections(tenantId: string): Promise<Row[]> {
+    return this.deps.db.withTenant(tenantId, async (tx) => (await tx.query<Row>("SELECT * FROM integrations WHERE kind = 'kivuli' AND enabled AND credential_ref IS NOT NULL ORDER BY (organization_id IS NOT NULL), created_at")).rows);
+  }
+
+  // ─── Indicators ──────────────────────────────────────────────────────────
+
+  private async indicators(tenantId: string, organizationId: string | null, client: EngineClient): Promise<{ summary: UpsertSummary; withdrawn: number; matches: number }> {
+    const pulled = await pullKivuliIndicators(client);
+    pulled.records = oncePerStoredValue(pulled.records);
+    const stored = await this.deps.db.withTenant(tenantId, async (tx) =>
+      (
+        await tx.query<StoredIndicator>(
+          "SELECT id, external_ref, confidence, severity, malware, threat_actor, expires_at, revoked, tags FROM indicators WHERE source = $1 AND organization_id IS NOT DISTINCT FROM $2::uuid AND external_ref IS NOT NULL",
+          [KIVULI_SOURCE, organizationId],
+        )
+      ).rows,
+    );
+    const known = new Map(stored.map((s) => [s.external_ref, s]));
+    const byAnalyst = (s: StoredIndicator) => s.revoked && !s.tags.includes(WITHDRAWN);
+    const changed = pulled.records.filter((r) => {
+      const s = known.get(r.externalRef);
+      return !s || (!byAnalyst(s) && !unchanged(s, r));
+    });
+
+    const summary: UpsertSummary = { received: pulled.records.length + pulled.skipped.length, created: 0, updated: 0, revoked: 0, skipped: [...pulled.skipped], indicatorIds: [] };
+    for (let i = 0; i < changed.length; i += BATCH) {
+      const part = await this.deps.db.withTenant(tenantId, (tx) => this.deps.intel.upsertRecords(tx, tenantId, organizationId, changed.slice(i, i + BATCH)));
+      summary.created += part.created;
+      summary.updated += part.updated;
+      summary.skipped.push(...part.skipped);
+      summary.indicatorIds.push(...part.indicatorIds);
+    }
+
+    // An empty list means something is wrong at the other end, not that every threat has gone.
+    let withdrawn = 0;
+    if (pulled.complete && pulled.records.length > 0) {
+      const current = new Set(pulled.records.map((r) => r.externalRef));
+      const saved = new Set(summary.indicatorIds);
+      const gone = stored.filter((s) => !s.revoked && !current.has(s.external_ref) && !saved.has(s.id)).map((s) => s.id);
+      if (gone.length > 0) {
+        withdrawn = await this.deps.db.withTenant(tenantId, async (tx) =>
+          (await tx.query("UPDATE indicators SET revoked = true, tags = array_append(tags, $2), expires_at = LEAST(coalesce(expires_at, now()), now()) WHERE id = ANY($1::uuid[])", [gone, WITHDRAWN])).rowCount ?? 0,
+        );
+      }
+    }
+    summary.revoked = withdrawn;
+
+    // Live events are matched as they arrive; only entries new to Bloody need a look back.
+    const before = new Set(stored.filter((s) => !s.revoked).map((s) => s.id));
+    const fresh = summary.indicatorIds.filter((id) => !before.has(id));
+    let matches = 0;
+    for (let i = 0; i < fresh.length; i += BATCH) {
+      matches += (await this.deps.intel.retroHunt(tenantId, organizationId ? [organizationId] : null, { indicatorIds: fresh.slice(i, i + BATCH), lookbackDays: HUNT_DAYS })).matches;
+    }
+    return { summary, withdrawn, matches };
+  }
+
+  // ─── Leaked accounts ─────────────────────────────────────────────────────
+
+  private async exchange(tenantId: string, row: Row, client: EngineClient): Promise<{ created: number }> {
+    const scope = (row.organization_id as string | null) ?? null;
+    const orgs = await this.deps.db.withTenant(tenantId, async (tx) =>
+      (await tx.query<{ id: string; name: string }>("SELECT id, name FROM organizations WHERE status IN ('active', 'onboarding') AND ($1::uuid IS NULL OR id = $1) ORDER BY name LIMIT 2000", [scope])).rows,
+    );
+    await sendOrganisations(client, orgs);
+    const { waiting, unreadable, open } = await pullHandoffs(client);
+    const allowed = new Set(orgs.map((o) => o.id));
+    let created = 0;
+    const attempt = async (id: number, fn: () => Promise<void>) => {
+      try {
+        await fn();
+      } catch (err) {
+        this.deps.log.warn({ handoff: id, err: err instanceof Error ? err.message : String(err) }, "a Kivuli hand-off failed; it is tried again on the next run");
+      }
+    };
+    for (const id of unreadable) await attempt(id, () => reportHandoff(client, id, { state: "refused", note: "Bloody could not read it. The two platforms may be on different versions." }));
+    for (const h of waiting) {
+      await attempt(h.id, async () => {
+        if (!allowed.has(h.organisation_id)) return reportHandoff(client, h.id, { state: "refused", note: "That organisation is not active in Bloody." });
+        const incident = await this.openIncident(tenantId, h, row);
+        if (incident.created) created++;
+        const note = await this.proposeReset(tenantId, h, incident.id);
+        await reportHandoff(client, h.id, { ...this.progress(incident), note });
+      });
+    }
+    for (const o of open) {
+      await attempt(o.id, async () => {
+        const incident = await this.incident(tenantId, o.incident_id);
+        if (!incident) return reportHandoff(client, o.id, { state: "refused", note: "The incident was deleted in Bloody." });
+        if (incident.status !== o.incident_status || incident.id !== o.incident_id) await reportHandoff(client, o.id, this.progress(incident));
+      });
+    }
+    return { created };
+  }
+
+  private progress(i: { id: string; number: number; status: string }): KivuliReport {
+    return { state: "open", incident_id: i.id, incident_number: i.number, incident_status: i.status, incident_url: `${this.deps.publicUrl.replace(/\/$/, "")}/incidents/${i.id}` };
+  }
+
+  /** The incident, or the one it was merged into. */
+  private async incident(tenantId: string, id: string): Promise<{ id: string; number: number; status: string } | null> {
+    return this.deps.db.withTenant(tenantId, async (tx) => {
+      let next: string | null = id;
+      for (let hop = 0; next && hop < 5; hop++) {
+        const { rows }: { rows: Row[] } = await tx.query<Row>("SELECT id, number, status, merged_into FROM incidents WHERE id = $1", [next]);
+        if (!rows[0]) return null;
+        if (!rows[0].merged_into) return { id: String(rows[0].id), number: Number(rows[0].number), status: String(rows[0].status) };
+        next = String(rows[0].merged_into);
+      }
+      return null;
+    });
+  }
+
+  private async openIncident(tenantId: string, h: KivuliHandoff, row: Row): Promise<{ id: string; number: number; status: string; created: boolean }> {
+    const ref = `handoff:${h.id}`;
+    const result = await this.deps.db.withTenant(tenantId, async (tx) => {
+      // The button and the scheduler can run together; only one of them may open the incident.
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`kivuli:${tenantId}:${ref}`]);
+      const { rows } = await tx.query<Row>("SELECT id, number, status FROM incidents WHERE external_source = $1 AND external_ref = $2 AND organization_id = $3", [KIVULI_SOURCE, ref, h.organisation_id]);
+      if (rows[0]) return { id: String(rows[0].id), number: Number(rows[0].number), status: String(rows[0].status), view: null };
+      const identities = await tx.query<{ id: string }>("SELECT id FROM identities WHERE organization_id = $1 AND kind = 'user' AND lower(principal) = ANY($2::text[]) LIMIT 200", [h.organisation_id, h.accounts.map((a) => a.toLowerCase())]);
+      const view = await createIncident(
+        tx,
+        this.deps.risk,
+        SYSTEM_ACTOR(tenantId, `integration:${String(row.id)}`),
+        {
+          tenantId,
+          organizationId: h.organisation_id,
+          title: h.title.length >= 3 ? h.title : `Leaked accounts at ${h.domain}`,
+          summary: incidentSummary(h, identities.rows.length),
+          severity: h.severity,
+          alertIds: [],
+          assetIds: [],
+          identityIds: identities.rows.map((i) => i.id),
+          attack: [{ id: "T1078", name: "Valid Accounts", tactic: "initial-access" }],
+          createdBy: `integration:${KIVULI_SOURCE}`,
+          external: { source: KIVULI_SOURCE, ref },
+        },
+        (err) => this.deps.log.warn({ err: err instanceof Error ? err.message : String(err) }, "linking a Kivuli incident into the graph failed"),
+      );
+      return { id: view.id, number: view.number, status: view.status, view };
+    });
+    if (result.view) {
+      this.deps.events.publish({
+        tenantId,
+        organizationId: h.organisation_id,
+        event: "incident.created",
+        occurredAt: new Date(this.deps.now()).toISOString(),
+        severity: result.view.severity,
+        subject: { kind: "incident", id: result.id, label: result.view.title },
+        data: { number: result.number, riskScore: result.view.riskScore, summary: result.view.summary, source: KIVULI_SOURCE },
+      });
+    }
+    return { id: result.id, number: result.number, status: result.status, created: result.view !== null };
+  }
+
+  /** Draft the message asking the client to reset the passwords. It is sent only once a person approves it. */
+  private async proposeReset(tenantId: string, h: KivuliHandoff, incidentId: string): Promise<string> {
+    const channels = await this.deps.db.withTenant(tenantId, async (tx) => (await tx.query<{ id: string }>("SELECT id FROM notification_channels WHERE enabled AND kind = 'email' AND organization_id = $1 ORDER BY created_at LIMIT 5", [h.organisation_id])).rows);
+    if (channels.length === 0) return "The incident lists the reset steps. No email channel is set up for this client in Bloody, so contact them yourself.";
+    const { subject, body } = resetRequest(h);
+    await this.deps.responses.request(
+      {
+        tenantId,
+        organizationId: h.organisation_id,
+        action: "send_email",
+        incidentId,
+        target: { kind: "incident", id: incidentId },
+        parameters: { channelIds: channels.map((c) => c.id), subject, body },
+        reason: `Ask the client to reset ${h.total === 1 ? "the leaked password" : "the leaked passwords"} Kivuli found at ${h.domain}`,
+        requestedBy: { kind: "service", id: KIVULI_SOURCE },
+        via: "user",
+        idempotencyKey: `kivuli:${h.id}:${incidentId}`,
+        forceApproval: true,
+      },
+      SYSTEM_ACTOR(tenantId, KIVULI_SOURCE),
+    );
+    return "An email asking the client to reset these passwords is waiting for approval in Bloody.";
+  }
+}

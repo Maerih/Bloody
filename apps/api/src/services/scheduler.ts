@@ -45,6 +45,8 @@ export interface SchedulerDeps {
   m365?: { assessDue(tenantId: string): Promise<number> };
   android?: { syncDue(tenantId: string): Promise<number> };
   appleMdm?: { syncDue(tenantId: string): Promise<number> };
+  /** Kivuli: leaked accounts every tick, indicators hourly. */
+  kivuli?: { syncDue(tenantId: string): Promise<number> };
   /** Security-awareness training reminders. */
   awareness?: { remindDue(tenantId: string): Promise<number> };
   /** Daily External Exposure rescans. */
@@ -266,6 +268,9 @@ export class Scheduler {
       });
       await guard(`apple-sync:${t.id}`, async () => {
         await this.deps.appleMdm?.syncDue(t.id);
+      });
+      await guard(`kivuli:${t.id}`, async () => {
+        await this.deps.kivuli?.syncDue(t.id);
       });
       await guard(`awareness-reminders:${t.id}`, async () => {
         await this.deps.awareness?.remindDue(t.id);

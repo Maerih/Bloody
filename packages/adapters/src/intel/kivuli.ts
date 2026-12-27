@@ -1,0 +1,166 @@
+import { createHash } from "node:crypto";
+import { IndicatorType, Severity } from "@bloody/contracts";
+import { z } from "zod";
+import { EngineClient, EngineError, type EngineClientOptions } from "../http/client.js";
+import { runHealthCheck, type HealthCheckResult } from "../http/health.js";
+import { buildIndicatorRecord, parseTlp, type IndicatorRecord, type IntelParseResult } from "./types.js";
+
+/**
+ * Kivuli connector — SCIAT's own dark-web intelligence platform. Bloody always calls Kivuli
+ * (`<endpoint>/bloody/sync/*`, bearer key made on Kivuli's Bloody link page); Kivuli never calls
+ * back. Three exchanges: the complete list of indicators worth matching, what is known about one
+ * observable, and leaked accounts an analyst handed over to become incidents.
+ */
+
+export const KIVULI_SOURCE = "kivuli";
+
+const Text = (max: number) => z.string().transform((s) => s.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, max));
+const When = z.string().datetime({ offset: true }).transform((s) => new Date(s).toISOString());
+
+const RemoteIndicator = z.object({
+  type: IndicatorType,
+  value: z.string().min(1).max(2048),
+  source: Text(200),
+  confidence: z.number(),
+  severity: Severity,
+  malware: Text(200).nullable(),
+  actor: Text(200).nullable(),
+  tags: z.array(Text(100)).max(100),
+  note: Text(1000).nullable(),
+  tlp: z.string(),
+  first_seen: When,
+  last_seen: When,
+  expires_at: When,
+});
+
+export const KivuliHandoff = z.object({
+  id: z.number().int().positive(),
+  organisation_id: z.guid(),
+  title: Text(300),
+  severity: Severity,
+  created_at: When,
+  domain: Text(255),
+  total: z.number().int().nonnegative(),
+  accounts: z.array(Text(320)).max(200),
+  items: z.array(z.object({ identity: Text(320), service: Text(500), kind: Text(40), password: z.boolean(), seen: When, source: Text(200) })).max(200),
+  steps: z.array(Text(500)).max(20),
+  link: z.string().max(2048),
+});
+export type KivuliHandoff = z.infer<typeof KivuliHandoff>;
+
+const Handoffs = z.object({
+  waiting: z.array(z.unknown()).max(200),
+  open: z.array(z.object({ id: z.number().int().positive(), incident_id: z.guid(), incident_status: z.string().max(20) })).max(200),
+});
+
+export const KivuliContext = z.object({
+  known: z.boolean(),
+  harmless: z.boolean(),
+  first_seen: When.nullable(),
+  last_seen: When.nullable(),
+  listed_by: z.array(Text(200)),
+  malware: z.array(Text(200)),
+  actors: z.array(Text(200)),
+  victims: z.array(Text(300)),
+  notes: z.array(Text(2000)),
+  findings: z.array(z.object({ title: Text(500), source: Text(200), date: When, url: z.string().url().max(2048) })),
+  mentions: z.number(),
+  url: z.string().url().max(2048).nullable(),
+});
+export type KivuliContext = z.infer<typeof KivuliContext>;
+
+export interface KivuliReport {
+  state: "open" | "refused";
+  incident_id?: string;
+  incident_number?: number;
+  incident_status?: string;
+  incident_url?: string;
+  note?: string;
+}
+
+export function createKivuliClient(opts: Omit<EngineClientOptions, "engine" | "auth"> & { key: string }): EngineClient {
+  const { key, ...rest } = opts;
+  return new EngineClient({ ...rest, engine: KIVULI_SOURCE, auth: { kind: "bearer", token: key } });
+}
+
+function checked<S extends z.ZodTypeAny>(schema: S, data: unknown, what: string): z.output<S> {
+  const r = schema.safeParse(data);
+  if (!r.success) throw new EngineError("invalid_response", `Kivuli sent ${what} in an unexpected shape`, { engine: KIVULI_SOURCE, retryable: false });
+  return r.data;
+}
+
+/** Stable per type and value, whatever its length, so a later list can be compared with the stored one. */
+export function kivuliRef(type: string, value: string): string {
+  return `kivuli:${type}:${createHash("sha256").update(value).digest("hex")}`;
+}
+
+export function kivuliIndicatorToRecord(raw: unknown): IndicatorRecord | string {
+  const p = RemoteIndicator.safeParse(raw);
+  if (!p.success) return `unexpected shape: ${p.error.issues.map((i) => i.path.join(".")).join(", ")}`;
+  const i = p.data;
+  const tlp = parseTlp(i.tlp);
+  if (tlp === "red" || tlp === "amber+strict") return "marked too sensitive to share";
+  const record = buildIndicatorRecord({
+    type: i.type,
+    value: i.value,
+    externalRef: KIVULI_SOURCE,
+    source: KIVULI_SOURCE,
+    confidence: i.confidence,
+    severity: i.severity,
+    firstSeenAt: i.first_seen,
+    lastSeenAt: i.last_seen,
+    expiresAt: i.expires_at,
+    threatActor: i.actor,
+    malware: i.malware,
+    tags: [`feed:${i.source}`, ...i.tags],
+    description: i.note,
+    tlp,
+    scoring: [`confidence ${Math.round(i.confidence)} and severity ${i.severity} set by Kivuli from ${i.source}`],
+  });
+  // The reference follows the tidied value, so two spellings of one name are one indicator.
+  return typeof record === "string" ? record : { ...record, externalRef: kivuliRef(record.type, record.value) };
+}
+
+/** The whole current list. `complete` is false when Kivuli had to cut it, so nothing may be withdrawn from it. */
+export async function pullKivuliIndicators(client: EngineClient): Promise<IntelParseResult & { complete: boolean }> {
+  const res = await client.get<unknown>("/bloody/sync/indicators", { timeoutMs: 60_000 });
+  const data = checked(z.object({ complete: z.boolean(), items: z.array(z.unknown()).max(20_000) }), res.data, "its indicators");
+  const out: IntelParseResult & { complete: boolean } = { records: [], skipped: [], complete: data.complete };
+  for (const item of data.items) {
+    const r = kivuliIndicatorToRecord(item);
+    if (typeof r === "string") out.skipped.push({ ref: String((item as { value?: unknown } | null)?.value ?? "?").slice(0, 200), reason: r });
+    else out.records.push(r);
+  }
+  return out;
+}
+
+export async function sendOrganisations(client: EngineClient, organisations: Array<{ id: string; name: string }>): Promise<void> {
+  await client.post("/bloody/sync/organisations", { json: { organisations: organisations.map((o) => ({ id: o.id, name: o.name.slice(0, 200) })) }, retry: true });
+}
+
+export async function pullHandoffs(client: EngineClient): Promise<{ waiting: KivuliHandoff[]; unreadable: number[]; open: Array<{ id: number; incident_id: string; incident_status: string }> }> {
+  const data = checked(Handoffs, (await client.get<unknown>("/bloody/sync/handoffs")).data, "its hand-offs");
+  const waiting: KivuliHandoff[] = [];
+  const unreadable: number[] = [];
+  for (const h of data.waiting) {
+    const p = KivuliHandoff.safeParse(h);
+    if (p.success) waiting.push(p.data);
+    else unreadable.push(Number((h as { id?: unknown } | null)?.id) || 0);
+  }
+  return { waiting, unreadable, open: data.open };
+}
+
+export async function reportHandoff(client: EngineClient, id: number, report: KivuliReport): Promise<void> {
+  await client.post(`/bloody/sync/handoffs/${id}`, { json: report, retry: true });
+}
+
+export async function kivuliContext(client: EngineClient, type: string, value: string): Promise<KivuliContext> {
+  return checked(KivuliContext, (await client.get<unknown>("/bloody/sync/context", { query: { type, value } })).data, "its answer");
+}
+
+export function kivuliHealthCheck(client: EngineClient): Promise<HealthCheckResult> {
+  return runHealthCheck(KIVULI_SOURCE, async () => {
+    const { data } = await client.get<{ platform?: string }>("/bloody/sync/health");
+    return data?.platform === "kivuli" ? { status: "healthy" } : { status: "unhealthy", error: { code: "invalid_response", message: "The address answered, but it is not Kivuli" } };
+  });
+}

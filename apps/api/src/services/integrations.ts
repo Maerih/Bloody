@@ -3,6 +3,7 @@ import {
   CoPilotClient,
   CoPilotSync,
   EngineClient,
+  createKivuliClient,
   createMispClient,
   createOpenCtiClient,
   createVelociraptorResponse,
@@ -10,6 +11,7 @@ import {
   isIpOrCidr,
   createWazuhApiClient,
   createWebhookBlockConnector,
+  kivuliHealthCheck,
   mispHealthCheck,
   openCtiHealthCheck,
   pullMispIndicators,
@@ -36,7 +38,7 @@ import type { SecretStore } from "./secret-store.js";
 
 /**
  * Engine integrations: configuration (credentials in the secret store, never returned), health
- * probes, pull synchronisation (SOCFortress CoPilot, MISP, OpenCTI) and response connectors
+ * probes, pull synchronisation (SOCFortress CoPilot, MISP, OpenCTI, Kivuli) and response connectors
  * (Wazuh active response, Velociraptor collections, signed firewall/DNS block webhook). Engines
  * are reached only through their network APIs via `@bloody/adapters` with the SSRF guard.
  */
@@ -53,6 +55,7 @@ const CAPABILITIES: Record<string, Capability[]> = {
   velociraptor: ["response", "ingest"],
   misp: ["health", "sync"],
   opencti: ["health", "sync"],
+  kivuli: ["health", "sync"],
   copilot: ["health", "sync", "ingest"],
   webhook_block: ["response"],
 };
@@ -103,6 +106,7 @@ const CONFIG_SCHEMAS: Record<string, z.ZodTypeAny> = {
     publishedOnly: z.boolean().default(true),
   }).strict(),
   opencti: Common.extend({ pageSize: z.number().int().min(1).max(5000).default(500), includeRevoked: z.boolean().default(true) }).strict(),
+  kivuli: Common.strict(),
   copilot: Common.extend({
     username: z.string().min(1).max(200),
     portal: z.enum(["main", "customer"]).default("main"),
@@ -115,8 +119,8 @@ const CONFIG_SCHEMAS: Record<string, z.ZodTypeAny> = {
 };
 const DEFAULT_CONFIG = Common.extend({}).passthrough();
 
-const CREDENTIAL_REQUIRED = new Set(["wazuh", "misp", "opencti", "copilot", "webhook_block", "velociraptor"]);
-const ENDPOINT_REQUIRED = new Set(["wazuh", "misp", "opencti", "copilot", "webhook_block", "velociraptor"]);
+const CREDENTIAL_REQUIRED = new Set(["wazuh", "misp", "opencti", "copilot", "webhook_block", "velociraptor", "kivuli"]);
+const ENDPOINT_REQUIRED = new Set(["wazuh", "misp", "opencti", "copilot", "webhook_block", "velociraptor", "kivuli"]);
 
 export function validateIntegrationConfig(kind: string, config: unknown): Record<string, unknown> {
   const schema = CONFIG_SCHEMAS[kind] ?? DEFAULT_CONFIG;
@@ -215,7 +219,13 @@ export interface SyncOutcome {
   error?: { code: string; message: string };
 }
 
+export interface KivuliLink {
+  sync(tenantId: string, row: Row): Promise<{ summary: UpsertSummary; message: string; report: Record<string, unknown> }>;
+}
+
 export class IntegrationService {
+  private kivuli: KivuliLink | null = null;
+
   constructor(private readonly deps: IntegrationServiceDeps) {}
 
   catalog() {
@@ -258,6 +268,15 @@ export class IntegrationService {
     return new CoPilotClient({ ...this.base(row), username: cfg.username, password: await this.secret(tenantId, row), portal: cfg.portal });
   }
 
+  async kivuliClient(tenantId: string, row: Row): Promise<EngineClient> {
+    return createKivuliClient({ ...this.base(row), key: await this.secret(tenantId, row) });
+  }
+
+  /** Kivuli does more than feed indicators, so its exchange lives in its own service. */
+  attachKivuli(link: KivuliLink): void {
+    this.kivuli = link;
+  }
+
   /** Live probe of the engine API; stores the result on the integration. */
   async health(tenantId: string, row: Row): Promise<HealthCheckResult> {
     const kind = String(row.kind);
@@ -275,6 +294,9 @@ export class IntegrationService {
           break;
         case "opencti":
           result = await openCtiHealthCheck(createOpenCtiClient({ ...this.base(row), token: await this.secret(tenantId, row) }));
+          break;
+        case "kivuli":
+          result = await kivuliHealthCheck(await this.kivuliClient(tenantId, row));
           break;
         case "copilot":
           result = await (await this.copilotClient(tenantId, row)).healthCheck();
@@ -337,6 +359,11 @@ export class IntegrationService {
         summary.afterCommit();
         outcome = { kind, status: "succeeded", message: plan.report.headline, startedAt, finishedAt: nowIso(), copilot: summary.view };
         await this.recordSync(tenantId, row, { ...state, lastPlanAt: plan.source.fetchedAt }, { headline: plan.report.headline, totals: plan.report.totals, created: summary.view.created, updated: summary.view.updated, warnings: summary.view.warnings.length });
+      } else if (kind === "kivuli") {
+        if (!this.kivuli) throw new HttpError(503, "kivuli_unavailable", "The Kivuli link is not running");
+        const done = await this.kivuli.sync(tenantId, row);
+        outcome = { kind, status: "succeeded", message: done.message, startedAt, finishedAt: nowIso(), intel: { ...done.summary, pages: 1 } };
+        await this.recordSync(tenantId, row, {}, done.report);
       } else {
         const organizationId = (row.organization_id as string | null) ?? null;
         let records;

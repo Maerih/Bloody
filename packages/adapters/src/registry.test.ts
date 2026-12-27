@@ -40,7 +40,7 @@ describe("AdapterRegistry", () => {
     expect(catalog.find((c) => c.key === "syslog")).toMatchObject({ engine: null, generic: true, actions: [] });
     expect(registry.supportedActions("wazuh")).toEqual(["block_ip", "disable_identity"]);
     expect(createDefaultRegistry({ wazuhActiveResponse: false }).supportedActions("wazuh")).toEqual([]);
-    expect(INTEL_CONNECTORS.map((c) => c.key)).toEqual(["misp", "opencti", "stix", "cisa_kev", "first_epss"]);
+    expect(INTEL_CONNECTORS.map((c) => c.key)).toEqual(["misp", "opencti", "kivuli", "stix", "cisa_kev", "first_epss"]);
     expect(RESPONSE_CONNECTORS.map((c) => c.key)).toEqual(["wazuh.active_response", "velociraptor.collect", "webhook.block"]);
   });
 

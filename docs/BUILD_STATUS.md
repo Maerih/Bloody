@@ -9,7 +9,7 @@ _Paused on 2026-10-09 at the owner's request. Branch: `maerih/bloody`._
 | `packages/contracts` | Shared schemas: canonical event, RBAC, modules/plans, engine catalog, AI, SOAR, reporting, dashboard DTOs |
 | `packages/engines` | Security Graph, explainable Risk Engine, Attack-Path Engine, Detection (Sigma subset, threshold, sequence, IOC), Correlator, built-in rule pack. 139 tests |
 | `packages/ai` | Providers: Ollama, vLLM, LM Studio, OpenAI-compatible, OpenAI, Anthropic, Google, Azure OpenAI, Bedrock, Mistral. SSRF guard, redaction, tool gateway with tiers, orchestrator. 160 tests |
-| `packages/adapters` | Wazuh, Zeek, Suricata, Falco, osquery, Velociraptor, OpenCanary, Trivy, Nuclei, Greenbone, syslog/CEF, Keycloak, CloudTrail, MISP, OpenCTI, STIX, KEV/EPSS, response connectors, SOCFortress CoPilot sync. 119 tests |
+| `packages/adapters` | Wazuh, Zeek, Suricata, Falco, osquery, Velociraptor, OpenCanary, Trivy, Nuclei, Greenbone, syslog/CEF, Keycloak, CloudTrail, MISP, OpenCTI, Kivuli, STIX, KEV/EPSS, response connectors, SOCFortress CoPilot sync. 119 tests |
 | `packages/automation` | SOAR playbooks, approval gates, automation rules, email (SMTP), webhook, Slack, Teams, syslog, in-app, cron. 115 tests |
 | `packages/reporting` | Report builders for every audience; HTML/PDF/CSV/JSON; MSSP white-labelling. 80 tests |
 | `apps/api` | Foundation done and tested: auth, sessions, CSRF, API keys, RBAC, Postgres RLS tenancy, audit, ingest pipeline, command center, MSSP, search. Part-B routes are written (AI, response/SOAR, playbooks, reports, integrations/CoPilot, notifications, commercial, MSSP admin, graph, detections, intel, vulnerabilities) and typecheck, but **part-B integration tests are not written yet**. 116+ tests |

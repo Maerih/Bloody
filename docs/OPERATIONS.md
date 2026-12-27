@@ -413,6 +413,7 @@ The compose files ship **development defaults only**. Before anything beyond a l
 | Velociraptor | Admin password; API client certificate (`api,investigator` role) written to the data volume on first boot | Move the API client config into the secret store, then delete the file |
 | MISP | `ADMIN_PASSWORD`, `ADMIN_KEY` (40 chars) | Dedicated sync user with read-only role and its own key |
 | OpenCTI | Admin password, `APP__ADMIN__TOKEN` | Dedicated lower-privileged connector token |
+| Kivuli | *Make a new key* on its Bloody link page; the old one stops at once | Link key, valid for this link only |
 | DFIR-IRIS | Admin password, API key, secret key, password salt | Dedicated API key |
 | Shuffle | Admin password, API key, encryption modifier | Dedicated API key |
 | Greenbone | `gvmd` admin | Dedicated GMP user with scan-only permissions |
@@ -423,6 +424,36 @@ The compose files ship **development defaults only**. Before anything beyond a l
 
 Integration secrets are stored encrypted as `credentialRef` (AES-256-GCM) and are never
 returned by the API.
+
+### Linking Kivuli
+
+Kivuli is SCIAT's own threat-intelligence platform. The link brings its known-bad indicators
+here to match against client devices, answers "what is known about this?" for analysts, and
+turns leaked accounts it finds into incidents. Bloody makes every call; Kivuli never connects
+to Bloody.
+
+1. In Kivuli: Admin → Bloody link → *Make a key* (administrator).
+2. Here: Integrations → Engine catalog → Kivuli. The address is Kivuli's own, followed by
+   `/api`, for example `https://kivuli.example.org/api`. Paste the key. Leave the connection
+   tenant-wide: leaks find their organisation by its domains.
+3. In Kivuli, on the same page: give each organisation its domains.
+4. Here: give each client an email channel (Settings → Notification Channels) scoped to its organisation.
+   Without one, the incident still lists the reset steps but no email is prepared.
+
+What to expect:
+
+- Leaks and organisations are exchanged on every scheduler tick (`SCHEDULER_INTERVAL_SECONDS`),
+  indicators hourly. *Sync* on the connection does everything at once. After a failure the link
+  rests for five minutes, then tries again by itself.
+- Indicators Kivuli drops are withdrawn here with the tag `kivuli:withdrawn`. An empty or
+  incomplete list withdraws nothing, and one an analyst revoked stays revoked.
+- Each leak becomes one incident. The email asking the client to reset the accounts always waits
+  for a person's approval, whatever the organisation's response policy says. Bloody cannot reset
+  passwords itself.
+- Remediating or closing the incident marks the accounts remediated in Kivuli.
+- Only staff with tenant-wide `intel:read` can ask Kivuli about a value, because its answers can
+  name other clients.
+- Link one Bloody account only. A second would replace the first one's organisations in Kivuli.
 
 ## Upgrades and upstream updates
 

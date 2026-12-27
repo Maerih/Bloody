@@ -57,7 +57,7 @@ describe("SCIAT Agent", () => {
     expect(list.find((x) => x.hostname === "ws-sciat-01")).toMatchObject({ engine: "sciat", status: "protected" });
     // The token itself is never stored, only its hash.
     const stored = await t.privileged.query("SELECT agent_token_hash FROM agents WHERE id = $1", [body.agentId]);
-    expect(stored.rows[0].agent_token_hash).not.toContain(token.split("_")[3]);
+    expect(stored.rows[0].agent_token_hash).not.toContain(token.slice(-20));
   });
 
   it("follows the isolation state the computer reports (isolated or released on the computer itself)", async () => {

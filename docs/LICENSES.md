@@ -100,6 +100,7 @@ Pinned versions are those in `infra/docker-compose.engines.yml` (Renovate propos
 | Greenbone Community Feed | Greenbone feed terms (NASL content largely GPL-2.0-or-later) | Legal review before commercial scanning; Enterprise Feed requires a contract |
 | Trivy vulnerability DB | Aggregated advisories, terms vary by source | Consumed, not redistributed |
 | MISP / OpenCTI feeds | Per feed (TLP and licence per source) | Only feeds whose terms permit commercial use |
+| Indicators from Kivuli | Per feed, as collected by Kivuli | Check that each feed's terms permit commercial use before relying on it for clients |
 | MaxMind GeoLite2 | MaxMind EULA, licence key required | **Not used** (disabled in Arkime); Bloody enriches geo itself |
 
 ## 3. Rejected components

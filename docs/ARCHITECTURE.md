@@ -60,7 +60,7 @@ In the single-process deployment the fabric is an in-process bus with the same i
 | `@bloody/contracts` | Shared zod schemas/types | `CanonicalEvent`, entities, RBAC, `MODULES`, `PLANS`, `ENGINES`, AI, SOAR, reporting, dashboard DTOs |
 | `@bloody/engines` | Proprietary analytics core | `SecurityGraph` (+ `InMemoryGraphStore`, store interface), `RiskEngine`, `AttackPathEngine`, `DetectionEngine` (Sigma subset compiler, threshold, sequence), `Correlator` |
 | `@bloody/ai` | AI provider abstraction + AI SOC | `createProvider(config, fetch)`, `AiOrchestrator`, `ToolGateway`, tool tiers READ→INVESTIGATE→RECOMMEND→REQUIRE_APPROVAL→EXECUTE |
-| `@bloody/adapters` | Engine adapters | `Adapter` interface (`normalize(raw) → IngestEvent[]`, `healthCheck()`, `actions`), Wazuh, Zeek, Suricata, Falco, osquery, Velociraptor, OpenCanary, MISP, OpenCTI, Greenbone, Nuclei, Trivy, CoPilot sync |
+| `@bloody/adapters` | Engine adapters | `Adapter` interface (`normalize(raw) → IngestEvent[]`, `healthCheck()`, `actions`), Wazuh, Zeek, Suricata, Falco, osquery, Velociraptor, OpenCanary, MISP, OpenCTI, Kivuli, Greenbone, Nuclei, Trivy, CoPilot sync |
 | `@bloody/automation` | SOAR + notifications | `PlaybookEngine`, `ApprovalGate`, `AutomationRuleEngine`, channel senders (SMTP email, webhook, Slack, Teams, syslog) |
 | `@bloody/reporting` | Reports | builders per `ReportType`, renderers HTML/PDF/CSV/JSON, scheduling helpers |
 | `@bloody/api` | Control plane | Fastify app, migrations, repositories, routes, auth, audit, metrics |

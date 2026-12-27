@@ -15,6 +15,7 @@ import { Select } from "../../components/Form";
 import { RelativeTime } from "../../components/RelativeTime";
 import { StatTile } from "../../components/StatTile";
 import { IndicatorsTable, IntelMatchesTable } from "../../features/intel/IntelTables";
+import { KivuliLookup } from "../../features/intel/KivuliPanel";
 import { IntegrationStatusList } from "../../features/integrations/IntegrationStatusList";
 import { KpiGrid, ModuleWorkspace } from "../../features/modules/ModuleWorkspace";
 import { SummaryWidgets } from "../../features/modules/SummaryWidgets";
@@ -115,8 +116,8 @@ function IntelGroups({ by, initialKey }: { by: IntelGroupBy; initialKey: string 
             compact
             icon={by === "actor" ? Skull : Target}
             title={by === "actor" ? "No indicators are attributed to a threat actor" : "No indicators are linked to a campaign or malware family"}
-            description="Attribution comes from intelligence feeds (MISP events, OpenCTI STIX relationships) or from analysts when adding IOCs."
-            engines={["misp", "opencti"]}
+            description="Attribution comes from intelligence feeds (Kivuli, MISP events, OpenCTI STIX relationships) or from analysts when adding IOCs."
+            engines={["kivuli", "misp", "opencti"]}
           />
         }
       />
@@ -153,11 +154,11 @@ function Feeds() {
         onRetry={() => void sources.refetch()}
         initialState={{ sort: { columnId: "indicators", direction: "desc" } }}
         exportFileName="bloody-intel-sources"
-        emptyState={<ConnectEngineEmptyState compact icon={Rss} title="No intelligence feeds have contributed indicators yet" engines={["misp", "opencti"]} />}
+        emptyState={<ConnectEngineEmptyState compact icon={Rss} title="No intelligence feeds have contributed indicators yet" engines={["kivuli", "misp", "opencti"]} />}
       />
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-        <Card title="Feed connections" padded={false} info="MISP and OpenCTI run as separate services; SCIAT syncs indicators over their REST / GraphQL APIs.">
-          <IntegrationStatusList engines={["misp", "opencti"]} />
+        <Card title="Feed connections" padded={false} info="Kivuli is SCIAT's own dark-web platform and syncs by itself every hour. MISP and OpenCTI run as separate services.">
+          <IntegrationStatusList engines={["kivuli", "misp", "opencti"]} />
         </Card>
         <Card title="Key-less open sources" info="Free sources enabled by default. Commercial API-keyed services are not part of the default stack.">
           <ul className="space-y-1.5">
@@ -196,6 +197,7 @@ function CtiOverview() {
         <StatTile label="Actors seen here" value={activeActors} loading={indicators.isPending || matches.isPending} icon={Skull} tone={(activeActors ?? 0) > 0 ? "critical" : "healthy"} href="/cti/actors" />
         <StatTile label="Feeds" value={sources.data?.length} loading={sources.isPending} icon={Rss} href="/cti/feeds" />
       </KpiGrid>
+      <KivuliLookup />
       <SummaryWidgets widgets={[IntelMatchesWidget]} columns={2} />
       <div>
         <div className="mb-2 flex flex-wrap items-center gap-2">

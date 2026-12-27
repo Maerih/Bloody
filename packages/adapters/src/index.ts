@@ -55,6 +55,7 @@ export * from "./intel/epss.js";
 export * from "./intel/kev.js";
 export * from "./intel/misp.js";
 export * from "./intel/opencti.js";
+export * from "./intel/kivuli.js";
 export * from "./intel/stix.js";
 export * from "./intel/types.js";
 export * from "./intel/vulnerabilities.js";

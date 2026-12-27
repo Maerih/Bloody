@@ -805,6 +805,33 @@ export function useUpdateAsset(id: string) {
 
 // ─── Threat intelligence & vulnerability posture ───────────────────────────
 
+export interface KivuliAnswer {
+  connected: true;
+  known: boolean;
+  harmless: boolean;
+  first_seen: string | null;
+  last_seen: string | null;
+  listed_by: string[];
+  malware: string[];
+  actors: string[];
+  victims: string[];
+  notes: string[];
+  findings: Array<{ title: string; source: string; date: string; url: string }>;
+  mentions: number;
+  url: string | null;
+}
+
+/** GET /intel/kivuli — what SCIAT's dark-web platform knows about one observable. */
+export function useKivuliContext(type: string, value: string, options: { enabled?: boolean } = {}) {
+  return useQuery<KivuliAnswer | { connected: false }, ApiError>({
+    queryKey: ["intel-kivuli", type, value],
+    queryFn: ({ signal }) => api.get<KivuliAnswer | { connected: false }>("/intel/kivuli", { signal, query: { type, value } }),
+    enabled: options.enabled ?? true,
+    staleTime: 5 * 60_000,
+    retry: false,
+  });
+}
+
 /** GET /intel/sources — feeds that contributed indicators (MISP, OpenCTI, manual…). */
 export function useIntelSources(options: ListOptions = {}) {
   const orgId = useScope(undefined);
