@@ -14,6 +14,7 @@ import { Field, Input, Select } from "../components/Form";
 import { Dialog, Drawer } from "../components/Overlay";
 import { PageHeader } from "../components/PageHeader";
 import { KivuliClientCard } from "../features/intel/KivuliClientCard";
+import { NovaSwitch } from "../features/nova/NovaSwitch";
 import { formatDate, formatDateTime, slugify } from "../lib/format";
 
 const RETENTION_PRESETS = [14, 30, 90, 180, 365, 730];
@@ -154,6 +155,7 @@ function OrganizationDetail({ org, organizations }: { org: Organization; organiz
         Open Command Center for {org.name}
       </Button>
       <KivuliClientCard organizationId={org.id} />
+      <NovaSwitch organizationId={org.id} name={org.name} />
       <form
         className="space-y-3 border-t border-line pt-4"
         onSubmit={(e) => {

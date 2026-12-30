@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createKivuliClient, kivuliIndicatorToRecord, kivuliRef, sendOrganisations } from "./kivuli.js";
+import { createKivuliClient, exchangeNova, kivuliIndicatorToRecord, kivuliRef, sendOrganisations } from "./kivuli.js";
 import { IndicatorRecord } from "./types.js";
 
 const base = {
@@ -53,5 +53,25 @@ describe("the shared client list", () => {
     const client = { organisation_id: org.id, client_id: 5, name: "Acme", url: "https://kivuli.example/clients/5", domains: [], open_alerts: 0, urgent_alerts: 0, leaked_logins: 0, grade: null, contact: [] };
     const answer = await sendOrganisations(answering({ ok: true, create: [{ client_id: 1, name: " \u0000 " }, { client_id: 2, name: "Beta" }], clients: [client, { ...client, url: "javascript:alert(1)" }] }), [org]);
     expect(answer).toEqual({ create: [{ client_id: 2, name: "Beta", industry: "" }], clients: [client] });
+  });
+});
+
+describe("NOVA's answers", () => {
+  const answering = (body: unknown) =>
+    createKivuliClient({ baseUrl: "https://kivuli.example/api", key: "kv_test", resolveHost: false, fetch: (async () => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } })) as typeof fetch });
+  const id = "0b8f7a3e-5a51-4c44-9d3a-111111111111";
+  const note = { id: 1, incident_id: id, question_id: id, person_id: null, state: "answered", text: "One\r\n\r\nTwo\u0000\u001b[31m", suggestions: [{ action: "block_ip", target: "198.51.100.23", why: "x" }] };
+  const ask = (body: unknown) => exchangeNova(answering(body), { organisations: [id], version: "v1" });
+
+  it("keeps the lines and drops characters that do not belong in text", async () => {
+    const { have, notes } = await ask({ have: "v1", working: [], notes: [note] });
+    expect(have).toBe("v1");
+    expect(notes[0]!.text).toBe("One\n\nTwo [31m");
+  });
+
+  it("passes over a note it cannot read and refuses an answer that is something else", async () => {
+    const { notes } = await ask({ have: "", working: [], notes: [{ ...note, state: "working" }, { ...note, incident_id: "x" }, null, { ...note, id: 2 }] });
+    expect(notes.map((n) => n.id)).toEqual([2]);
+    await expect(ask({ ok: true })).rejects.toThrow(/NOVA's answer/);
   });
 });

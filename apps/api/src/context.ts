@@ -7,6 +7,7 @@ import type { HostInventoryService } from "./services/host-inventory.js";
 import type { M365Service } from "./services/m365.js";
 import type { AndroidService } from "./services/android.js";
 import type { KivuliService } from "./services/kivuli.js";
+import type { NovaService } from "./services/nova.js";
 import type { AppleMdmService } from "./services/apple-mdm.js";
 import type { RmmGuardService } from "./services/rmm-guard.js";
 import type { FootholdsService } from "./services/footholds.js";
@@ -85,6 +86,7 @@ export interface AppServices {
   android: AndroidService;
   appleMdm: AppleMdmService;
   kivuli: KivuliService;
+  nova: NovaService;
   rmmGuard: RmmGuardService;
   footholds: FootholdsService;
   patching: PatchingService;

@@ -354,8 +354,8 @@ export async function intelRoutes(app: FastifyInstance, s: AppServices): Promise
     const auth = requireAuth(request);
     const { id } = parse(IdParam, request.params);
     if (orgScopeFor(auth, "intel:read") !== "all") throw forbidden("Kivuli's answers are for SCIAT analysts");
-    await s.db.withTenant(auth.tenantId, (tx) => loadOne(tx, "organizations", id, "Organization"));
-    return s.kivuli.client(auth.tenantId, id);
+    const org = await s.db.withTenant(auth.tenantId, (tx) => loadOne(tx, "organizations", id, "Organization"));
+    return { ...(await s.kivuli.client(auth.tenantId, id)), nova: org.nova_allowed === true };
   });
 
   app.get("/intel/sources", { config: cti }, async (request) => {

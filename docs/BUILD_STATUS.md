@@ -76,7 +76,10 @@ Known follow-ups from the infra report:
   shows how the client looks from outside.
 - The top bar and the Command Center fit a phone's screen.
 
-Next: Kivuli's agent across both, then connected devices.
+- **NOVA on incidents:** for clients an administrator allowed, *Ask NOVA* on an incident brings back what
+  probably happened and suggested actions. Names stay here, and every suggestion a person picks waits for approval.
+
+Next: connected devices.
 
 ## How to resume
 

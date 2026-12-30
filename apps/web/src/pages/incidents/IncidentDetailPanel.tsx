@@ -16,6 +16,7 @@ import { RelativeTime } from "../../components/RelativeTime";
 import { ReportMenu } from "../../components/ReportMenu";
 import { RiskScore } from "../../components/RiskScore";
 import { SkeletonText } from "../../components/Skeleton";
+import { NovaPanel } from "../../features/nova/NovaPanel";
 import { hrefForEntity } from "../../lib/entityLinks";
 import { formatDateTime, humanize } from "../../lib/format";
 import { RequestResponseActionDialog } from "./RequestResponseActionDialog";
@@ -147,6 +148,8 @@ function IncidentDetailBody({ incident }: { incident: IncidentDetail }) {
       <Section title="Summary">
         {incident.summary ? <p className="whitespace-pre-wrap text-base text-fg">{incident.summary}</p> : <p className="text-sm text-fg-subtle">No summary yet.</p>}
       </Section>
+
+      <NovaPanel incidentId={incident.id} organizationId={orgId} />
 
       <Section title="Risk">
         <div className="flex items-start gap-3">

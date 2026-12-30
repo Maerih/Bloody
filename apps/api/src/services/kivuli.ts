@@ -14,6 +14,7 @@ import type { DomainEventBus } from "./domain-events.js";
 import { createIncident } from "./incidents.js";
 import type { IntegrationService } from "./integrations.js";
 import type { IntelService, UpsertSummary } from "./intel.js";
+import type { NovaService, NovaState } from "./nova.js";
 import type { ResponseService } from "./response.js";
 
 /**
@@ -32,6 +33,7 @@ import type { ResponseService } from "./response.js";
  *  - Clients, every tick: Kivuli keeps the client list for both platforms. A client someone there
  *    asked to have here becomes an organization, and Kivuli's outside view of every shared client
  *    is kept for our own staff. Nothing is ever closed from there: devices stay protected.
+ *  - NOVA, every tick and at once when someone asks: see nova.ts.
  */
 
 const INDICATOR_INTERVAL_MS = 60 * 60_000;
@@ -48,6 +50,7 @@ export interface KivuliServiceDeps {
   responses: ResponseService;
   risk: RiskEngine;
   quota: QuotaService;
+  nova: NovaService;
   events: DomainEventBus;
   publicUrl: string;
   /** The domain passkeys belong to: Kivuli can use them only when it names the same one. */
@@ -182,7 +185,7 @@ export class KivuliService {
     if (matches > 0) parts.push(`${matches} match(es) in recent events`);
     if (leaks.created > 0) parts.push(`${leaks.created} incident(s) opened from leaked accounts`);
     if (leaks.added > 0) parts.push(`${leaks.added} organization(s) made for Kivuli's clients`);
-    return { summary, message: parts.join(", "), state: { ...(leaks.linked ? { staff: leaks.linked } : {}), ...(leaks.clients ? { clients: leaks.clients } : {}) }, report: { received: summary.received, created: summary.created, updated: summary.updated, revoked: withdrawn, skipped: summary.skipped.length, matches, incidents: leaks.created } };
+    return { summary, message: parts.join(", "), state: { ...(leaks.linked ? { staff: leaks.linked } : {}), ...(leaks.clients ? { clients: leaks.clients } : {}), ...(leaks.nova ? { nova: leaks.nova } : {}) }, report: { received: summary.received, created: summary.created, updated: summary.updated, revoked: withdrawn, skipped: summary.skipped.length, matches, incidents: leaks.created } };
   }
 
   /** What Kivuli knows about one observable, or that it is not connected. */
@@ -321,6 +324,32 @@ export class KivuliService {
     await Promise.allSettled(this.turns.values());
   }
 
+  /** Someone asked NOVA something, or it may now read more or less: say so now instead of at the next tick. */
+  novaChanged(tenantId: string): void {
+    void this.tellNova(tenantId);
+  }
+
+  /** Whether there is a connection NOVA could use. */
+  async connected(tenantId: string): Promise<boolean> {
+    return (await this.ownConnection(tenantId)) !== undefined;
+  }
+
+  /** Trouble with NOVA must not hold up leaked accounts, so it is only noted; the next run tries again. */
+  private tellNova(tenantId: string): Promise<NovaState | null> {
+    return this.inTurn(`${tenantId}:nova`, async () => {
+      let last: NovaState | null = null;
+      try {
+        const row = await this.ownConnection(tenantId);
+        if (!row) return null;
+        last = (row.sync_state as { nova?: NovaState } | null)?.nova ?? null;
+        return await this.deps.nova.exchange(tenantId, row, await this.deps.integrations.kivuliClient(tenantId, row));
+      } catch (err) {
+        this.deps.log.warn({ err: err instanceof Error ? err.message : String(err) }, "talking to NOVA failed; it is tried again on the next run");
+        return last;
+      }
+    });
+  }
+
   private async tellStaffNow(tenantId: string): Promise<void> {
     await this.inTurn(tenantId, async () => {
       const row = await this.ownConnection(tenantId);
@@ -329,10 +358,10 @@ export class KivuliService {
   }
 
   /** One list at a time: an older one arriving last would reopen an account that was just closed. */
-  private inTurn<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
-    const turn = (this.turns.get(tenantId) ?? Promise.resolve()).then(fn, fn);
-    this.turns.set(tenantId, turn);
-    const done = () => void (this.turns.get(tenantId) === turn && this.turns.delete(tenantId));
+  private inTurn<T>(what: string, fn: () => Promise<T>): Promise<T> {
+    const turn = (this.turns.get(what) ?? Promise.resolve()).then(fn, fn);
+    this.turns.set(what, turn);
+    const done = () => void (this.turns.get(what) === turn && this.turns.delete(what));
     turn.then(done, done);
     return turn;
   }
@@ -432,7 +461,7 @@ export class KivuliService {
 
   // ─── Leaked accounts ─────────────────────────────────────────────────────
 
-  private async exchange(tenantId: string, row: Row, client: EngineClient): Promise<{ created: number; added: number; linked: string[] | null; clients: KivuliClientView[] | null }> {
+  private async exchange(tenantId: string, row: Row, client: EngineClient): Promise<{ created: number; added: number; linked: string[] | null; clients: KivuliClientView[] | null; nova: NovaState | null }> {
     const own = row.organization_id === null && (await this.ownConnection(tenantId))?.id === row.id;
     const { orgs, added, clients } = await this.tellOrganisations(tenantId, row, client, own);
     const { waiting, unreadable, open } = await pullHandoffs(client);
@@ -462,7 +491,8 @@ export class KivuliService {
         if (incident.status !== o.incident_status || incident.id !== o.incident_id) await reportHandoff(client, o.id, this.progress(incident));
       });
     }
-    return { created, added, clients, linked: own ? await this.inTurn(tenantId, () => this.tellStaff(tenantId, row, client)) : null };
+    const nova = own ? await this.tellNova(tenantId) : null;
+    return { created, added, clients, nova, linked: own ? await this.inTurn(tenantId, () => this.tellStaff(tenantId, row, client)) : null };
   }
 
   private progress(i: { id: string; number: number; status: string }): KivuliReport {

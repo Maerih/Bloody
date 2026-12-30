@@ -848,12 +848,86 @@ export interface KivuliClient {
 
 /** GET /intel/kivuli/organizations/:id — how one organization looks from outside. `client` is null when it is not a client there. */
 export function useKivuliClient(organizationId: string, options: { enabled?: boolean } = {}) {
-  return useQuery<{ connected: false } | { connected: true; client: KivuliClient | null; email: boolean }, ApiError>({
+  return useQuery<{ connected: false; nova: boolean } | { connected: true; client: KivuliClient | null; email: boolean; nova: boolean }, ApiError>({
     queryKey: ["intel-kivuli-client", organizationId],
     queryFn: ({ signal }) => api.get(`/intel/kivuli/organizations/${enc(organizationId)}`, { signal }),
     enabled: options.enabled ?? true,
     staleTime: 60_000,
     retry: false,
+  });
+}
+
+/** Something NOVA suggests for an incident. `request` is set once somebody asked for it. */
+export interface NovaSuggestion {
+  action: string;
+  target: { kind: string; id?: string; label?: string; value?: string };
+  why: string;
+  subject?: string;
+  body?: string;
+  request: { id: string; status: string } | null;
+}
+
+export interface NovaNote {
+  id: string;
+  state: "asked" | "reading" | "answered" | "failed";
+  /** False for a note someone had NOVA leave from Kivuli. */
+  question: boolean;
+  askedBy: string | null;
+  body: string | null;
+  suggestions: NovaSuggestion[];
+  createdAt: string;
+  answeredAt: string | null;
+}
+
+export interface IncidentNova {
+  connected: boolean;
+  allowed: boolean;
+  notes: NovaNote[];
+}
+
+const novaKey = (incidentId: string) => ["incident-nova", incidentId] as const;
+export const novaIsReading = (n: NovaNote | undefined): boolean => n?.state === "asked" || n?.state === "reading";
+
+/** GET /incidents/:id/nova — what NOVA wrote about an incident. Looks again every few seconds while it is reading. */
+export function useIncidentNova(incidentId: string, options: { enabled?: boolean } = {}) {
+  return useQuery<IncidentNova, ApiError>({
+    queryKey: novaKey(incidentId),
+    queryFn: ({ signal }) => api.get(`/incidents/${enc(incidentId)}/nova`, { signal }),
+    enabled: options.enabled ?? true,
+    refetchInterval: (q) => (novaIsReading(q.state.data?.notes[0]) ? 5_000 : 60_000),
+    retry: false,
+  });
+}
+
+export function useAskNova(incidentId: string) {
+  const qc = useQueryClient();
+  return useMutation<IncidentNova, ApiError, void>({
+    mutationFn: () => api.post<IncidentNova>(`/incidents/${enc(incidentId)}/nova`, {}),
+    onSuccess: (data) => qc.setQueryData(novaKey(incidentId), data),
+  });
+}
+
+/** Ask for one of NOVA's suggestions. It always waits for approval. */
+export function useNovaSuggestion(incidentId: string) {
+  const qc = useQueryClient();
+  return useMutation<unknown, ApiError, { noteId: string; index: number; subject?: string; body?: string }>({
+    mutationFn: ({ noteId, index, ...text }) => api.post(`/incidents/${enc(incidentId)}/nova/${enc(noteId)}/suggestions/${index}`, text),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: novaKey(incidentId) });
+      void qc.invalidateQueries({ queryKey: ["response-actions"] });
+    },
+  });
+}
+
+/** PUT /organizations/:id/nova — whether NOVA may read this client's incidents. */
+export function useAllowNova(organizationId: string) {
+  const qc = useQueryClient();
+  return useMutation<{ allowed: boolean }, ApiError, boolean>({
+    mutationFn: (allowed) => api.put(`/organizations/${enc(organizationId)}/nova`, { allowed }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["intel-kivuli-client", organizationId] });
+      void qc.invalidateQueries({ queryKey: ["incident-nova"] });
+    },
   });
 }
 

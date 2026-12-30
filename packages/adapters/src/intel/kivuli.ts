@@ -11,7 +11,8 @@ import { buildIndicatorRecord, parseTlp, type IndicatorRecord, type IntelParseRe
  * back. It collects the complete list of indicators worth matching, asks what is known about one
  * observable, picks up leaked accounts an analyst handed over to become incidents, and tells Kivuli
  * who works here, so one key and one account open and close both platforms. The list of clients is
- * kept in Kivuli: each side is told what the other knows about the ones they share.
+ * kept in Kivuli: each side is told what the other knows about the ones they share. NOVA, the agent
+ * in Kivuli, reads the incidents of the clients it may help with and answers questions about them.
  */
 
 export const KIVULI_SOURCE = "kivuli";
@@ -201,6 +202,42 @@ export async function sendStaff(client: EngineClient, staff: { people: KivuliCol
 export async function openKivuli(client: EngineClient, personId: string): Promise<string> {
   const res = await client.post<unknown>("/bloody/sync/open", { json: { person_id: personId } });
   return checked(z.object({ url: z.string().url().max(2048).regex(/^https?:/) }), res.data, "its address").url;
+}
+
+/** NOVA's words: several lines, and nothing a page or an e-mail could trip over. */
+const Prose = (max: number) => z.string().transform((s) => s.replace(/\r\n?/g, "\n").replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, " ").trim().slice(0, max));
+
+/** Something NOVA wrote about an incident: the answer to a question asked here, or a note someone there had it leave. */
+const NovaNote = z.object({
+  id: z.number().int().positive(),
+  incident_id: z.guid(),
+  question_id: z.guid().nullable(),
+  person_id: z.guid().nullable(),
+  state: z.enum(["answered", "failed"]),
+  text: Prose(12_000),
+  suggestions: z.array(z.object({ action: Text(40), target: Text(300).default(""), why: Text(600).default(""), subject: Text(200).optional(), body: Prose(8000).optional() })).max(20).default([]),
+});
+export type NovaNote = z.infer<typeof NovaNote>;
+
+export interface NovaExchange {
+  /** Organisations NOVA may help with. What Kivuli holds about any other is deleted there. */
+  organisations: string[];
+  /** Names this list of incidents, so it is sent only when it changed. */
+  version: string;
+  cases?: unknown[];
+  questions?: Array<{ id: string; person_id: string; case: unknown }>;
+}
+
+/** Hand NOVA the open incidents it may read and what was asked about them; collect what it wrote. */
+export async function exchangeNova(client: EngineClient, body: NovaExchange): Promise<{ have: string; working: string[]; notes: NovaNote[] }> {
+  const res = await client.post<unknown>("/bloody/sync/nova", { json: body, retry: true });
+  const data = checked(z.object({ have: z.string().max(64), working: z.array(z.guid()).max(1000), notes: z.array(z.unknown()).max(200) }), res.data, "NOVA's answer");
+  return { have: data.have, working: data.working, notes: each(NovaNote, data.notes) };
+}
+
+/** These were stored here and need not be sent again. */
+export async function receivedNova(client: EngineClient, ids: number[]): Promise<void> {
+  await client.post("/bloody/sync/nova/received", { json: { ids }, retry: true });
 }
 
 export async function pullHandoffs(client: EngineClient): Promise<{ waiting: KivuliHandoff[]; unreadable: number[]; open: Array<{ id: number; incident_id: string; incident_status: string }> }> {

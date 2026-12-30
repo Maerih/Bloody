@@ -471,6 +471,21 @@ What to expect:
 - Removing or unlinking a client in Kivuli changes nothing here. When a client leaves, close the
   organization here as well.
 
+**NOVA on incidents.** Off for every client until someone with tenant-wide `org:write` opens the
+organization and presses *Allow NOVA*.
+
+- What NOVA reads goes to the company that runs its AI model, chosen in Kivuli (DeepSeek at first).
+  Check that your agreement with the client allows it. The client's own name is sent. Names of people
+  and devices, email addresses, internal addresses and secrets are replaced or removed first, but a name Bloody does not know can
+  still be in free text, such as a command line.
+- *Ask NOVA* on an incident costs AI credit each time. Nothing is asked by itself; the limit is 20
+  questions an hour. The answer usually takes a few minutes.
+- NOVA only suggests. Each suggestion a person picks becomes a request that waits for approval, an
+  email to the client included.
+- *Stop NOVA for this client* makes Kivuli delete that client's incidents at its next call. Answers
+  already on incidents here stay. What the AI provider keeps is under its own terms.
+- Clients' own logins never see any of it.
+
 **One staff list.** Everyone with a tenant-wide role here is listed on Kivuli's Bloody link page.
 A Kivuli administrator presses *Give access* once per person and picks their role there. Then:
 
@@ -483,7 +498,7 @@ A Kivuli administrator presses *Give access* once per person and picks their rol
 - The link key can open every linked Kivuli account, so guard it like an administrator's. It is
   stored encrypted here and never shown again; *Disconnect* in Kivuli ends it at once.
 
-Update Kivuli before Bloody. The staff list needs Kivuli's side to exist; the client list works
+Update Kivuli before Bloody. The staff list and NOVA need Kivuli's side to exist; the client list works
 once both are updated, and either order is safe.
 
 ### When someone cannot sign in

@@ -148,6 +148,21 @@ can never close one. Its outside view of each shared client is kept in the conne
 `sync_state.clients` and served by `GET /intel/kivuli/organizations/:id` to tenant-wide
 `intel:read` only.
 
+**NOVA on incidents** (`services/nova.ts`, `services/nova-case.ts`). NOVA is the AI agent in Kivuli.
+`organizations.nova_allowed` is off until an administrator turns it on, because what NOVA reads goes
+to the AI provider behind it. For allowed organizations each tick sends the open incidents as a case
+file, but only when something in them changed, and at least once an hour. The file is built in one
+place, `buildCases`: devices and people become references made from their id ("Device 4c1f9a"),
+every other string passes through `Names.hide`, which also removes email addresses, internal
+addresses, user folders and secrets, and notes people wrote are never read. What comes back passes
+through `Names.show`, so staff see the real names.
+
+A question lives in `nova_notes` (asked → reading → answered or failed), one open question per
+incident and 20 an hour. `resolveSuggestions` keeps a suggestion only if its action is on a short list
+and its target belongs to that incident. A suggestion is text until a person presses it; then
+`ResponseService.request` runs with that person as requester, always waits for approval, and a second
+press returns the first request. NOVA itself has no login, key or route here.
+
 ## 8. UI
 
 Inspired by the supplied Command Center screenshots: dark slate top bar (account/org selector,

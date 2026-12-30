@@ -255,7 +255,7 @@ describe("Kivuli link: one client list", () => {
     expect(stored!.clients.map((c: Json) => c.organisation_id)).toEqual([org]);
     const path = (id: string) => `/intel/kivuli/organizations/${id}`;
     expect((await admin.get(path(org))).body).toMatchObject({ connected: true, email: true, client: { grade: "C", open_alerts: 4, leaked_logins: 9, contact: ["amina@acme.example"] } });
-    expect((await admin.get(path(tenant.orgIds[1]!))).body).toEqual({ connected: true, client: null, email: false });
+    expect((await admin.get(path(tenant.orgIds[1]!))).body).toEqual({ connected: true, client: null, email: false, nova: false });
     expect((await admin.get(path(other.orgIds[0]!))).status).toBe(404);
     for (const role of ["customer_viewer", "org_admin"] as const) {
       const person = await createUser(t, tenant.tenantId, { roles: [{ role, organizationId: org }], organizationId: org });

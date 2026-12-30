@@ -53,6 +53,7 @@ import { HostInventoryService } from "./services/host-inventory.js";
 import { M365Service, systemDnsResolver } from "./services/m365.js";
 import { AndroidService } from "./services/android.js";
 import { KivuliService } from "./services/kivuli.js";
+import { NovaService } from "./services/nova.js";
 import { AppleMdmService } from "./services/apple-mdm.js";
 import { RmmGuardService } from "./services/rmm-guard.js";
 import { FootholdsService } from "./services/footholds.js";
@@ -277,7 +278,8 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     log,
     now,
   });
-  const kivuli = new KivuliService({ db, integrations, intel, responses, risk, quota, events: domainEvents, publicUrl: config.http.publicUrl, passkeyDomain: keys.domain, log, now });
+  const nova = new NovaService({ db, responses, publicUrl: config.http.publicUrl, log, now });
+  const kivuli = new KivuliService({ db, integrations, intel, responses, risk, quota, nova, events: domainEvents, publicUrl: config.http.publicUrl, passkeyDomain: keys.domain, log, now });
   integrations.attachKivuli(kivuli);
   const appControl = new AppControlService(now);
   const m365 = new M365Service({ db, secrets: secretStore, fetch: fetchImpl, dns: deps.dns ?? systemDnsResolver(), now });
@@ -339,6 +341,7 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     android,
     appleMdm,
     kivuli,
+    nova,
     paymentProviders,
     intel,
     enrichment: new EnrichmentService({ db, inventory, events: domainEvents, enabled: config.features.vulnEnrichment, config: config.enrichment, fetch: engineFetch, resolveHost, now }),
